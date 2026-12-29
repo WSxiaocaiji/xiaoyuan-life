@@ -1,0 +1,74 @@
+diff --git a/companion_v2/role_work/life/body_clock.py b/companion_v2/role_work/life/body_clock.py
+--- a/companion_v2/role_work/life/body_clock.py
++++ b/companion_v2/role_work/life/body_clock.py
+@@ -72,6 +72,27 @@
+ GROUP_WORKLOAD_PER_TURN = 0.35
+ GROUP_WORKLOAD_MAX = 18.0
+ _CALENDAR_ACTIVITY_MAX_DURATION_MINUTES = 360
++
++# 小元补丁（2026-12-26）：疲劳度 v2。
++# 旧口径 = 私聊条数×1.0 + 阅读分钟×0.25 + 日程 + 群聊，结果：100 条私聊必然顶格 100，
++# 而看视频/听歌/画画/写作这些同样耗神的事情一条都没算进去。
++# 新口径：多来源负荷 + 收益递减——聊天/群聊走 sqrt（越聊越多但边际递减），
++# 所有「真做」的活动按 分钟 × 强度 累加，最后整体做指数饱和（无限逼近 100，不硬顶）。
++WORKLOAD_CHAT_PER_SQRT = 4.0
++WORKLOAD_GROUP_PER_SQRT = 3.0
++WORKLOAD_SATURATION = 60.0
++WORKLOAD_READING_PER_MINUTE = 0.18
++WORKLOAD_ACTIVITY_FILE = r"D:\xiaoyuan-activity\state\plugin_acts.jsonl"
++# 动作 -> (默认分钟, 疲劳强度/分钟)。强度越高越费神：动手创作 > 读书 > 被动看/听。
++# 新增生活化活动时只要在这里加一行，workload 会自动把它算进来。
++WORKLOAD_ACTIVITY_MINUTES = {
++    "watch_video": (20.0, 0.10),
++    "listen_music": (4.0, 0.08),
++    "read_novel": (8.0, 0.18),
++    "draw": (25.0, 0.35),
++    "write": (20.0, 0.30),
++}
++WORKLOAD_ACTIVITY_DEFAULT = (15.0, 0.20)
+ 
+ _WAKE_ALARM_TITLE_RE = re.compile(r"^(?:设置?(?:好)?(?:起床)?闹钟|闹钟|(?:晨间|早晨|早上|定时)?起床|叫醒)")
+ _NATURAL_SLEEP_OR_WAKE_RE = re.compile(r"自然醒|睡懒觉|赖床|午睡|午休|补觉|睡前|入睡|睡觉")
+@@ -253,7 +274,41 @@
+         calendar_score = min(CALENDAR_WORKLOAD_MAX, calendar_minutes * CALENDAR_WORKLOAD_PER_MINUTE)
+         group_turns = self._group_interaction_count(context, cutoff=cutoff, now_stamp=now_stamp)
+         group_score = min(GROUP_WORKLOAD_MAX, group_turns * GROUP_WORKLOAD_PER_TURN)
+-        return max(0, min(100, round(inbound_count * 1.0 + reading_minutes * 0.25 + calendar_score + group_score)))
++        # 疲劳度 v2：聊天/群聊 sqrt 递减，活动按分钟×强度累加，整体指数饱和。
++        chat_load = WORKLOAD_CHAT_PER_SQRT * (float(max(0, inbound_count)) ** 0.5)
++        group_load = min(GROUP_WORKLOAD_MAX, WORKLOAD_GROUP_PER_SQRT * (float(max(0, group_turns)) ** 0.5))
++        activity_load = self._activity_load(now)
++        load = (chat_load + group_load + calendar_score
++                + reading_minutes * WORKLOAD_READING_PER_MINUTE + activity_load)
++        saturate = 1.0 - pow(2.7<phone>045, -max(0.0, load) / WORKLOAD_SATURATION)
++        return max(0, min(100, round(saturate * 100)))
++
++    def _activity_load(self, now):
++        """按最近的「真做」流水估算活动负荷（分钟 × 强度）。文件缺失或坏行一律跳过。"""
++        local_now = now.astimezone()
++        cutoff = local_now - timedelta(hours=24)
++        total = 0.0
++        try:
++            session_rows = []
++            with open(WORKLOAD_ACTIVITY_FILE, "r", encoding="utf-8") as handle:
++                for line in handle:
++                    if line.strip():
++                        session_rows.append(line)
++        except OSError:
++            return 0.0
++        for raw in session_rows:
++            try:
++                row = json.loads(raw)
++                stamp_text = str(row.get("ts") or "")[:19]
++                stamp_at = datetime.strptime(stamp_text, "%Y-%m-%d %H:%M:%S").replace(tzinfo=local_now.tzinfo)
++            except (ValueError, TypeError, KeyError):
++                continue
++            if stamp_at < cutoff or stamp_at > local_now:
++                continue
++            action = str(row.get("action") or "")
++            minutes, intensity = WORKLOAD_ACTIVITY_MINUTES.get(action, WORKLOAD_ACTIVITY_DEFAULT)
++            total += float(minutes) * float(intensity)
++        return total
+ 
+     @staticmethod
+     def _merge_intervals(intervals):

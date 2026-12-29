@@ -1,0 +1,756 @@
+diff --git "a/upstream/D:\\\345\260\217\345\205\203\351\241\271\347\233\256\\_upgrade\\pc-7.6.8\\staging\\companion_v2\\role_work\\life\\initiative.py" "b/data\\plugins\\astrbot_plugin_private_companion\\companion_v2\\role_work\\life\\initiative.py"
+index 2ecc59c..73f1dca 100644
+--- a/companion_v2/role_work/life/initiative.py
++++ b/companion_v2/role_work/life/initiative.py
+@@ -8,25 +8,38 @@ stays inside the "failure isolated + switchable off" contract of ADR-001.
+ 
+ from __future__ import annotations
+ 
++import threading
++
+ import hashlib
+-from datetime import datetime, time, timedelta
++import asyncio
++from datetime import datetime
++import json
++from datetime import time, timedelta
++from pathlib import Path
+ from zoneinfo import ZoneInfo
+ 
+ from companion_v2.execution.models import TaskError
++from . import media_bridge
+ 
+ # 她清醒的时段（本地时间）。往外的时候交给 sleep 流程，不再另起活动。
+ AWAKE_FROM = time(8, 30)
+ AWAKE_TO = time(23, 30)
+ 
+ # 想做的事只有这几种；rest 表示"什么都不做"，也算一个正当的决定。
+-ACTIONS = ("listen", "watch", "rest")
++ACTIONS = ("listen", "watch", "read", "browse", "rest")
+ 
+ # 候选池故意写得具体一点：模糊的目标会让下游的素材与日记都空泛。
++# 小元补丁：候选必须是能搜到的具体条目（原来写的是"一张没什么歌词的钢琴专辑"这类
++# 抽象描述，交到网易云/B站搜索必然空手而归，等于永远执行失败）。
+ TARGETS = {
+-    "listen": ("一张没什么歌词的钢琴专辑", "一段大提琴独奏", "几张老爵士的现场录音",
+-               "一个只有雨声和白噪音的歌单"),
+-    "watch": ("一段讲老城区的纪录片", "一支做陶的手工视频", "一集介绍深海生物的科普片",
+-              "一个拍街头小吃的短片"),
++    "listen": (
++        "坂本龙一 Merry Christmas Mr. Lawrence",
++        "陈奕迅 富士山下",
++        "李健 贝加尔湖畔",
++        "宇多田光 First Love",
++        "久石让 天空之城",
++    ),
++    "watch": ("堀与宫村", "葬送的芙莉莲", "间谍过家家", "孤独摇滚"),
+ }
+ 
+ 
+@@ -44,14 +57,56 @@ class LifeInitiative:
+     def __init__(self, runtime):
+         self.runtime = runtime
+         self.app = runtime.app
+-        # 冷却与配额放在内存里：重启后最多多跑一次，不值得为它加一张表。
++        # 冷却与配额在内存里算，同时落到 life_initiative_state.json，重启后接着算。
+         self._last_at: datetime | None = None
+         self._count = 0
+         self._day = ""
++        # 生活 tick 可能多个线程同时进来，决策必须串行，否则冷却挡不住并发。
++        self._consider_lock = threading.Lock()
++        self._load_cooldown()
+         self.last_decision: dict | None = None
++        self._in_flight = False
+         self.last_blocked: str | None = None
+         self.failure_code: str | None = None
+ 
++    # -- 冷却状态 -------------------------------------------------------------
++
++    def _cooldown_file(self):
++        from .media_bridge import _data_root
++        return (_data_root() / "plugin_data" / "astrbot_plugin_private_companion"
++                / "installations" / "main" / "runtime" / "life_initiative_state.json")
++
++    def _load_cooldown(self) -> None:
++        try:
++            state = json.loads(self._cooldown_file().read_text(encoding="utf-8"))
++            raw = state.get("last_at")
++            loaded = datetime.fromisoformat(raw) if raw else None
++            if loaded is not None and loaded.tzinfo is not None:
++                loaded = loaded.astimezone().replace(tzinfo=None)
++            self._last_at = loaded
++            self._count = int(state.get("count") or 0)
++            self._day = str(state.get("day") or "")
++        except Exception:  # noqa: BLE001
++            pass
++
++    def _save_cooldown(self) -> None:
++        try:
++            path = self._cooldown_file()
++            try:
++                state = json.loads(path.read_text(encoding="utf-8"))
++            except Exception:  # noqa: BLE001
++                state = {}
++            stamp = self._last_at
++            if stamp is not None and stamp.tzinfo is not None:
++                stamp = stamp.astimezone().replace(tzinfo=None)
++            state["last_at"] = stamp.isoformat() if stamp else None
++            state["count"] = self._count
++            state["day"] = self._day
++            path.parent.mkdir(parents=True, exist_ok=True)
++            path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
++        except Exception:  # noqa: BLE001
++            pass
++
+     # -- 门控 ---------------------------------------------------------------
+ 
+     def _settings(self) -> dict:
+@@ -81,10 +136,23 @@ class LifeInitiative:
+             gap = int(gap)
+         except (TypeError, ValueError):
+             gap = 90
++        # 调试闸门：临时文件把冷却压短，用来验证链路；删掉文件即恢复配置值。
++        try:
++            override = Path(r"D:\xiaoyuan-activity\state\initiative_gap_override.txt").read_text(encoding="utf-8").strip()
++            if override.isdigit():
++                gap = int(override)
++        except Exception:  # noqa: BLE001
++            pass
+         if cap >= 0 and self._count >= cap:
+             return "daily_cap"
+-        if gap > 0 and self._last_at is not None and now - self._last_at < timedelta(minutes=gap):
+-            return "cooldown"
++        if gap > 0 and self._last_at is not None:
++            # 用时间戳比较：冷却是跨重启读回来的，naive/aware 可能不一致，差值比较会直接 TypeError。
++            try:
++                elapsed = now.timestamp() - self._last_at.timestamp()
++            except Exception:  # noqa: BLE001
++                elapsed = None
++            if elapsed is not None and elapsed < gap * 60:
++                return "cooldown"
+         return None
+ 
+     # -- 决策 ---------------------------------------------------------------
+@@ -94,25 +162,248 @@ class LifeInitiative:
+         profile = self.app.role_state.body_clock.profile(context, now=now)
+         return {"workload": profile.get("workload_score") or 0, "sleep_debt": profile.get("sleep_debt_minutes") or 0}
+ 
++    def _life_state(self) -> dict:
++        try:
++            from .media_bridge import _data_root
++            path = (_data_root() / "plugin_data" / "astrbot_plugin_private_companion"
++                    / "installations" / "main" / "runtime" / "life_initiative_state.json")
++            return json.loads(path.read_text(encoding="utf-8")) or {}
++        except Exception:  # noqa: BLE001
++            return {}
++
++    def _remember_action(self, action: str) -> None:
++        try:
++            from .media_bridge import _data_root
++            path = (_data_root() / "plugin_data" / "astrbot_plugin_private_companion"
++                    / "installations" / "main" / "runtime" / "life_initiative_state.json")
++            state = self._life_state()
++            state["last_action"] = action
++            state["last_at"] = datetime.now().isoformat(timespec="seconds")
++            path.parent.mkdir(parents=True, exist_ok=True)
++            path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
++        except Exception:  # noqa: BLE001
++            pass
++
++    def _recent_decision(self, window) -> bool:
++        """最近是否已经起过念，供契机的兜底判断用。"""
++        if self._last_at is None:
++            return False
++        try:
++            return (self.app.now() - self._last_at) < window
++        except Exception:  # noqa: BLE001
++            return False
++
++    def _provider(self):
++        """找一个可用模型：从 star 注册表拿到插件自己的 context，再取 provider。"""
++        try:
++            from .media_bridge import _star_entries
++            ctx = None
++            identifier = ""
++            for name, star in _star_entries(None):
++                if star is None or not hasattr(star, "context"):
++                    continue
++                ctx = getattr(star, "context", None)
++                config = getattr(star, "config", None)
++                if isinstance(config, dict):
++                    identifier = str((config.get("model", {}) or {}).get("provider_id") or "")
++                if ctx is not None:
++                    break
++            self._probe(f"provider probe: ctx={type(ctx).__name__ if ctx is not None else None} id={identifier!r}")
++            if ctx is None:
++                return None
++            getter = getattr(ctx, "get_provider_by_id", None)
++            if identifier and callable(getter):
++                found = getter(identifier)
++                if found is not None and callable(getattr(found, "text_chat", None)):
++                    return found
++            using = getattr(ctx, "get_using_provider", None)
++            if callable(using):
++                for origin in (None, "她小元:FriendMessage:<qq>"):
++                    try:
++                        found = using(origin) if origin else using()
++                    except TypeError:
++                        found = using()
++                    except Exception:  # noqa: BLE001
++                        found = None
++                    if found is not None and callable(getattr(found, "text_chat", None)):
++                        self._probe(f"provider probe: using ok {type(found).__name__}")
++                        return found
++            self._probe("provider probe: none found")
++        except Exception as error:  # noqa: BLE001
++            self._probe(f"provider probe failed: {type(error).__name__}")
++        return None
++
++    def _today_done(self, local_now: datetime) -> dict:
++        """今天做过什么：按本地日期数一遍生活活动。"""
++        counts: dict[str, int] = {}
++        try:
++            for activity in self.runtime.activities():
++                work = getattr(activity, "work", None)
++                if work is None:
++                    continue
++                stamp = getattr(activity, "updated_at", None)
++                try:
++                    if stamp is None or stamp.astimezone().date() != local_now.date():
++                        continue
++                except Exception:  # noqa: BLE001
++                    continue
++                kind = str(getattr(work, "kind", "") or "")
++                if kind:
++                    counts[kind] = counts.get(kind, 0) + 1
++        except Exception:  # noqa: BLE001
++            return counts
++        return counts
++
++    @staticmethod
++    def _parse_decision(text: str) -> dict | None:
++        raw = str(text or "").strip()
++        start, end = raw.find("{"), raw.rfind("}")
++        if start < 0 or end <= start:
++            return None
++        try:
++            data = json.loads(raw[start:end + 1])
++        except Exception:  # noqa: BLE001
++            return None
++        if not isinstance(data, dict):
++            return None
++        action = str(data.get("action") or "").strip()
++        if action not in ACTIONS:
++            return None
++        target = str(data.get("target") or "").strip()[:80]
++        if action in ("listen", "watch") and not target:
++            return None
++        try:
++            minutes = int(data.get("minutes") or 0)
++        except (TypeError, ValueError):
++            minutes = 0
++        return {
++            "action": action,
++            "target": target,
++            "minutes": max(0, min(minutes, 120)),
++            "reason": str(data.get("reason") or "")[:120],
++            "text": str(data.get("text") or "").strip()[:200],
++        }
++
++    async def _ask_model(self, local_now: datetime, bearings: dict, hits: list) -> dict | None:
++        provider = self._provider()
++        if provider is None:
++            self._probe("decision provider missing")
++            return None
++        lines: list[str] = []
++        for hit in hits[:4]:
++            for line in (hit.get("lines") or [])[:3]:
++                lines.append(f"- {line}")
++        done = self._today_done(local_now)
++        done_text = "、".join(f"{key} {value} 次" for key, value in done.items()) or "还没有"
++        last = self.last_decision or {}
++        last_text = f"{last.get('action')}《{last.get('target')}》" if last else "（今天还没起过念）"
++        prompt = (
++            f"现在 {local_now.strftime('%Y-%m-%d %H:%M')}，没人跟她说话，这是她自己的时间。\n"
++            "刚刚被这些事勾起（只是线索，不决定她想做什么）：\n" + "\n".join(lines) + "\n"
++            f"今天的忙碌度 {bearings['workload']}/100（按聊了多少、读了多久折算，越高表示今天越热闹，不是疲惫程度），"
++            f"欠睡 {bearings['sleep_debt']} 分钟。\n"
++            f"今天已经做过：{done_text}。\n"
++            f"上一次她的念头：{last_text}。\n"
++            + self._fail_line() + self._blocked_line()
++            + (f"她最近的口味：{self._preference_line()}（可以参考，不强制）。\n" if self._preference_line() else "")
++            + "\n"
++            "她能做的事：听歌（网易云，自己搜歌）、看番（按她追的番找正片单集）、读书（本地小说接着读）、休息（什么也不做）。\n"
++            "只输出 JSON：{\"action\": \"listen / watch / read / browse / rest 其中之一（browse=翻他的歌单）\", \"target\": \"具体歌名或番名，rest 时可空\", "
++            "\"minutes\": 15, \"reason\": \"她自己的理由\", \"text\": \"用她的口吻写一句此刻想做的事\"}\n"
++            "要求：聊动漫之后她完全可以想去看番，也可能想去听歌或接着读，别被契机种类限制；"
++            "忙碌度高不代表必须休息——只有真的困（欠睡很多）或她自己不想动时才 rest；"
++            "target 必须能直接搜到（歌用「歌手 歌名」，番用番名）。"
++        )
++        try:
++            from astrbot_host.aux_llm import safe_aux_text_chat
++            response = await asyncio.wait_for(
++                safe_aux_text_chat(
++                    provider,
++                    prompt=prompt,
++                    system_prompt="你是小元，此刻由你自己决定想做什么。只输出 JSON。",
++                    contexts=[],
++                    max_tokens=500,
++                ),
++                timeout=40,
++            )
++        except Exception as error:  # noqa: BLE001
++            self._probe(f"decision model failed: {type(error).__name__}")
++            return None
++        decision = self._parse_decision(getattr(response, "completion_text", ""))
++        if decision is None:
++            self._probe("decision parse failed")
++        return decision
++
++    async def _decide_async(self, local_now: datetime, bearings: dict, hits: list) -> None:
++        try:
++            self._probe("decide asking model top=" + str(hits[0].get("kind") if hits else ""))
++            decision = await self._ask_model(local_now, bearings, hits)
++            if decision is None:
++                decision = self._heuristic(local_now, hits)
++            if decision is None:
++                return
++            decision.setdefault("trigger", hits[0] if hits else None)
++            self._remember_action(str(decision.get("action") or ""))
++            self._last_at = self.app.now()
++            self._count += 1
++            self.last_decision = decision
++            try:
++                self._publish(decision)
++            except Exception as error:  # noqa: BLE001
++                self.failure_code = type(error).__name__
++                self._probe(f"publish failed: {type(error).__name__}")
++            self._probe(
++                f"decide action={decision.get('action')} target={decision.get('target')} "
++                f"reason={decision.get('reason')}"
++            )
++            self._schedule_execute(decision)
++        finally:
++            self._in_flight = False
++
++    def _heuristic(self, local_now: datetime, hits: list) -> dict | None:
++        """模型不可用时的退化判断：只看契机的「第一反应」，不做时段限制。"""
++        top = hits[0] if hits else {}
++        bearings = self._bearings(self.app.now())
++        if bearings["sleep_debt"] >= 240:
++            return {"action": "rest", "target": "", "minutes": 0, "reason": "欠睡太多",
++                    "text": "有点困，先什么都不做，安静待一会儿。"}
++        mapped = {"novel": "read", "calendar": "read", "weather": "listen",
++                  "energy": "rest", "chat": "listen", "mood": "listen"}
++        action = mapped.get(str(top.get("kind") or "")) or "read"
++        if action == "rest":
++            return {"action": "rest", "target": "", "minutes": 0, "reason": str(top.get("detail") or ""),
++                    "text": f"{top.get('detail') or '有点乏'}，先安静待一会儿。"}
++        if action == "read":
++            target = "手边那本书"
++        else:
++            target = _pick(TARGETS[action], f"{local_now.date().isoformat()}:{local_now.hour}")
++        if not target:
++            return None
++        minutes = 15 if action == "listen" else 20 if action == "watch" else 12
++        return {"action": action, "target": target, "minutes": minutes, "reason": "顺着刚才的念头",
++                "text": f"想{('听一会儿' if action == 'listen' else '看一会儿' if action == 'watch' else '接着读一会儿')}{target}。"}
++
+     def _decide(self, now: datetime, local_now: datetime) -> dict | None:
+         bearings = self._bearings(now)
+-        # 累了就先别安排新的，休息是个正当的决定。
+-        if bearings["workload"] >= 0.8 or bearings["sleep_debt"] >= 240:
+-            return {"action": "rest", "target": "", "minutes": 0,
+-                    "reason": "身体消耗已经不小，先什么都不做",
+-                    "text": "这会儿有点乏，不想安排什么，就安静待一会儿。"}
+-
+-        hour = local_now.hour
+-        action = "listen" if hour < 13 or hour >= 19 else "watch"
+-        seed = f"{self.runtime.context.key}:{local_now.date().isoformat()}:{hour}"
+-        target = _pick(TARGETS[action], seed)
+-        if not target:
++        try:
++            from . import triggers
++            hits = triggers.scan({}, recent_decision=self._recent_decision)
++        except Exception as error:  # noqa: BLE001
++            hits = []
++            self._probe(f"trigger scan failed: {type(error).__name__}")
++        if not hits:
++            self._probe("no-trigger skip")
+             return None
+-        minutes = 15 if action == "listen" else 20
+-        verb = "听一会儿" if action == "listen" else "看一会儿"
+-        reason = "上午想安静一点" if hour < 12 else "下午想换个脑子" if hour < 19 else "夜里适合听点慢的"
+-        return {"action": action, "target": target, "minutes": minutes, "reason": reason,
+-                "text": f"{reason}，想{verb}{target}。"}
++        self._probe(f"trigger={triggers.summarize(hits)}")
++        try:
++            loop = asyncio.get_running_loop()
++        except RuntimeError:
++            loop = None
++        if loop is not None and not self._in_flight:
++            self._in_flight = True
++            loop.create_task(self._decide_async(local_now, bearings, hits))
++            return None
++        return self._heuristic(local_now, hits)
+ 
+     # -- 落库与发布 ---------------------------------------------------------
+ 
+@@ -120,10 +411,320 @@ class LifeInitiative:
+         """把念想发布成她自己的素材，日记、时间线与主动联系都能读到。"""
+         text = decision["text"]
+         event = self.runtime.event("initiative", text)
+-        decision["source_id"] = event.source.source_id
+-        decision["at"] = event.occurred_at.isoformat()
++        decision["source_id"] = str(getattr(getattr(event, "source", None), "source_id", "") or "")
++        stamp = getattr(event, "received_at", None) or getattr(event, "occurred_at", None)
++        decision["at"] = stamp.isoformat() if hasattr(stamp, "isoformat") else str(stamp)
++
++    def _executed_today(self) -> int:
++        state = self._life_state()
++        if str(state.get("executed_day") or "") != datetime.now().date().isoformat():
++            return 0
++        try:
++            return int(state.get("executed_count") or 0)
++        except (TypeError, ValueError):
++            return 0
++
++    def _mark_executed(self) -> None:
++        try:
++            state = self._life_state()
++            today = datetime.now().date().isoformat()
++            count = self._executed_today() + 1
++            state["executed_day"] = today
++            state["executed_count"] = count
++            from .media_bridge import _data_root
++            path = (_data_root() / "plugin_data" / "astrbot_plugin_private_companion"
++                    / "installations" / "main" / "runtime" / "life_initiative_state.json")
++            path.parent.mkdir(parents=True, exist_ok=True)
++            path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
++        except Exception:  # noqa: BLE001
++            pass
++
++    def _preferences_file(self):
++        from pathlib import Path as _Path
++        return _Path(r"D:\xiaoyuan-activity") / "state" / "preferences.json"
++
++    def _load_preferences(self) -> dict:
++        try:
++            return json.loads(self._preferences_file().read_text(encoding="utf-8"))
++        except Exception:  # noqa: BLE001
++            return {}
++
++    def _remember_failure(self, decision: dict, result: dict) -> None:
++        """把没做成的事记两小时，提示词里会提醒她别再撞。"""
++        try:
++            data = self._load_preferences()
++        except Exception:  # noqa: BLE001
++            return
++        rows = data.get("recent_failures") if isinstance(data.get("recent_failures"), list) else []
++        rows.append({
++            "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
++            "action": str(decision.get("action") or ""),
++            "target": str(decision.get("target") or decision.get("action") or ""),
++            "reason": str(result.get("reason") or "")[:60],
++        })
++        data["recent_failures"] = rows[-12:]
++        try:
++            self._save_preferences(data)
++        except Exception:  # noqa: BLE001
++            pass
++
++    def _save_preferences(self, data: dict) -> None:
++        try:
++            path = self._preferences_file()
++            path.parent.mkdir(parents=True, exist_ok=True)
++            path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
++        except Exception:  # noqa: BLE001
++            pass
++
++    def _remember_preference(self, action: str, result: dict) -> None:
++        """记住她的口味：谁唱的、追什么番、读哪本书，下次决策时她自己能想起来。"""
++        key = {"listen": "artists", "watch": "anime", "read": "novels"}.get(action)
++        if not key:
++            return
++        name = str(result.get("artists") or result.get("anime") or result.get("title") or "").strip()
++        if not name:
++            return
++        data = self._load_preferences()
++        bucket = data.setdefault(key, {})
++        bucket[name] = int(bucket.get(name) or 0) + 1
++        try:
++            path = self._preferences_file()
++            path.parent.mkdir(parents=True, exist_ok=True)
++            path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
++        except Exception:  # noqa: BLE001
++            pass
++
++    def _fail_line(self) -> str:
++        """刚失败过的目标别再马上试一遍。"""
++        try:
++            data = self._load_preferences()
++        except Exception:  # noqa: BLE001
++            return ""
++        rows = data.get("recent_failures") if isinstance(data, dict) else None
++        if not isinstance(rows, list) or not rows:
++            return ""
++        now = datetime.now()
++        alive = []
++        for row in rows[-4:]:
++            try:
++                at = datetime.strptime(str(row.get("at") or ""), "%Y-%m-%d %H:%M:%S")
++            except (TypeError, ValueError):
++                continue
++            if (now - at).total_seconds() <= 7200:
++                alive.append(f"{row.get('target')}（{row.get('reason')}）")
++        if not alive:
++            return ""
++        return "刚刚试过但没成的：%s —— 两小时内别重复同一件，换个方向。\n" % "、".join(alive)
++
++    def _blocked_line(self) -> str:
++        """今天搜不到正片的番，直接告诉她别选。"""
++        try:
++            names = media_bridge.blocked_anime()
++        except Exception:  # noqa: BLE001
++            return ""
++        if not names:
++            return ""
++        return "今天这几部在 B 站搜不到正片，别选：%s。\n" % "、".join(names[:4])
++
++    def _preference_line(self) -> str:
++        data = self._load_preferences()
++        tops = []
++        for key, label in (("artists", "常听"), ("anime", "在追"), ("novels", "在读")):
++            bucket = data.get(key) or {}
++            if not bucket:
++                continue
++            names = [name for name, _count in sorted(bucket.items(), key=lambda item: -int(item[1] or 0))[:3]]
++            if names:
++                tops.append(f"{label}：" + "、".join(names))
++        return "，".join(tops)
++
++    async def _fallback_read(self, decision: dict, first: dict) -> None:
++        """想做的事没做成，退一步换一件：去读书，别让这次念头白起。"""
++        action = str(decision.get("action") or "")
++        try:
++            result = media_bridge.read_novel(self.app, "")
++        except Exception as error:  # noqa: BLE001
++            self._probe(f"fallback failed: {type(error).__name__}")
++            return
++        self._probe(f"execute fallback read ok={result.get('ok')}")
++        if not result.get("ok"):
++            return
++        want = {"listen": "想听歌", "browse": "想翻他的歌单", "watch": "想看番"}.get(action, "原本想做的事")
++        decision["execution"] = dict(result)
++        decision["fallback_from"] = {"action": action, "reason": str(first.get("reason") or "")}
++        reason = str(decision.get("reason") or "")
++        decision["reason"] = (reason + f"（{want}没成，改去读书了）").strip()
++        self._mark_executed()
++        self._record_act(decision, result)
++        self._remember_preference("read", result)
++        try:
++            summary = str(result.get("summary") or "")[:200]
++            self.runtime.event(
++                "life_media",
++                f"本来{want}，没成，就翻起了《{result.get('title')}》：{summary}",
++            )
++        except Exception:  # noqa: BLE001
++            pass
++
++    def _record_act(self, decision: dict, result: dict) -> None:
++        """把真做的事写进影子引擎的共享账本，让自由活动面板与日记都能看到。"""
++        action = str(decision.get("action") or "")
++        kind = {"listen": "listen_music", "browse": "listen_music", "watch": "watch_video", "read": "read_novel", "rest": "rest"}.get(action)
++        if kind is None:
++            return
++        title = str(result.get("title") or result.get("anime") or decision.get("target") or "")
++        row = {
++            "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
++            "action": kind,
++            "target": str(decision.get("target") or ""),
++            "detail": title,
++            "thought": str(decision.get("text") or ""),
++            "comment": str(decision.get("reason") or ""),
++            "source": "plugin",
++        }
++        try:
++            from pathlib import Path as _Path
++            path = _Path(r"D:\xiaoyuan-activity") / "state" / "plugin_acts.jsonl"
++            path.parent.mkdir(parents=True, exist_ok=True)
++            with path.open("a", encoding="utf-8") as handle:
++                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
++        except Exception:  # noqa: BLE001
++            return
++        # 顺手同步一次 free-day 汇总（失败不影响真做本身）
++        try:
++            import importlib.util as _ilu
++            from pathlib import Path as _Path2
++            mod_path = _Path2(r"D:\xiaoyuan-activity") / "src" / "companion_bridge.py"
++            spec = _ilu.spec_from_file_location("xiaoyuan_activity_bridge", mod_path)
++            module = _ilu.module_from_spec(spec)
++            spec.loader.exec_module(module)
++            module.sync()
++        except Exception:  # noqa: BLE001
++            pass
++
++    def _schedule_execute(self, decision: dict) -> None:
++        """真做：把「想听/想看」交给对应插件；不阻塞主链路，失败只留痕。"""
++        if decision.get("action") not in ("listen", "watch", "read", "browse", "rest"):
++            return
++        if not bool(self._settings().get("initiative_execute_enabled", True)):
++            decision["execution"] = {"ok": False, "reason": "execute_disabled"}
++            return
++        try:
++            cap = int(self._settings().get("initiative_execute_daily_cap") or 20)
++        except (TypeError, ValueError):
++            cap = 20
++        if cap >= 0 and self._executed_today() >= cap:
++            decision["execution"] = {"ok": False, "reason": "execute_daily_cap"}
++            return
++        try:
++            loop = asyncio.get_running_loop()
++        except RuntimeError:
++            decision["execution"] = {"ok": False, "reason": "no_running_loop"}
++            return
++        loop.create_task(self._execute(decision))
++
++    def _start_sleep_for(self, decision: dict) -> dict:
++        """把"想睡了"变成身体时钟里真实的一段睡眠；失败原样报告，不假装睡了。"""
++        try:
++            now = self.app.now()
++            local = now.astimezone() if getattr(now, "tzinfo", None) else now
++            night = local.hour >= 21 or local.hour < 6
++            settings = self.runtime.settings or {}
++            minutes = int(settings.get("sleep_minutes") or 480) if night else 25
++            request_id = "initiative-" + str(decision.get("at") or local.strftime("%Y%m%d%H%M"))
++            saved = self.runtime.start_sleep(
++                request_id,
++                minutes,
++                label=str(decision.get("target") or "").strip() or None,
++                sleep_kind="night" if night else "nap",
++            )
++            return {"ok": True, "activity": str(getattr(saved, "activity_id", "")),
++                    "title": str(getattr(saved, "description", "") or ("睡了" if night else "眯了一会儿")),
++                    "minutes": minutes, "sleep_kind": "night" if night else "nap"}
++        except Exception as error:  # noqa: BLE001
++            return {"ok": False, "reason": f"sleep_failed:{type(error).__name__}:{str(error)[:160]}"}
++
++    async def _execute(self, decision: dict) -> None:
++        if decision.get("action") == "rest":
++            # 睡觉走官方身体时钟：真的开一段 sleep 活动（night/nap），到点由 body_clock 自动醒。
++            result = self._start_sleep_for(decision)
++            decision["execution"] = result
++            self._probe(f"execute action=rest ok={result.get('ok')} reason={result.get('reason', '')}")
++            try:
++                self.runtime.event("life_rest", str(decision.get("text") or "先安静待一会儿"))
++            except Exception:  # noqa: BLE001
++                pass
++            if result.get("ok"):
++                self._mark_executed()
++                self._record_act(decision, {"ok": True, "title": result.get("title") or "睡了",
++                                            "summary": f"{result.get('minutes')} 分钟"})
++            else:
++                self._remember_failure(decision, result)
++            return
++        if decision.get("action") == "read":
++            # 读书是纯本地 IO，不需要模型也不需要事件循环
++            result = media_bridge.read_novel(self.app, decision.get("target", ""))
++            decision["execution"] = result
++            self._probe(f"execute action=read ok={result.get('ok')} reason={result.get('reason', '')}")
++            if result.get("ok"):
++                self._mark_executed()
++                self._record_act(decision, result)
++                self._remember_preference("read", result)
++                try:
++                    from . import triggers as _tr
++                    _tr.suppress_novel()
++                except Exception:  # noqa: BLE001
++                    pass
++                try:
++                    self.runtime.event(
++                        "life_media",
++                        f"真的读了《{result.get('title')}》{result.get('summary', '')[:300]}",
++                    )
++                except Exception:  # noqa: BLE001
++                    pass
++            return
++        kind = {"listen": "listen_music", "browse": "browse_music"}.get(str(decision.get("action")), "watch_video")
++        try:
++            result = await media_bridge.run(self.app, kind, decision.get("target", ""))
++        except Exception as error:  # noqa: BLE001
++            result = {"ok": False, "reason": f"executor_error:{type(error).__name__}"}
++        decision["execution"] = result
++        self._probe(f"execute action={decision.get('action')} result={json.dumps(result, ensure_ascii=False)[:400]}")
++        if not result.get("ok"):
++            self._remember_failure(decision, result)
++            await self._fallback_read(decision, result)
++            return
++        self._mark_executed()
++        self._record_act(decision, result)
++        self._remember_preference(str(decision.get("action") or ""), result)
++        summary = str(result.get("summary") or "")[:400]
++        title = str(result.get("title") or decision.get("target") or "")
++        try:
++            origin = ""
++            if result.get("from_playlist"):
++                origin = f"（从他 {result.get('from_person') or ''} 的歌单《{result.get('from_playlist')}》里翻到的）"
++            verb = "听" if kind in ("listen_music", "browse_music") else "看"
++            self.runtime.event("life_media", f"真的{verb}了《{title}》{origin}。{summary}")
++        except Exception:  # noqa: BLE001
++            pass
++
++    def _probe(self, text: str) -> None:
++        """M4 埋点：临时把 consider 的判定写进文件，方便在没有日志界面的情况下定位。"""
++        try:
++            import pathlib
++            path = pathlib.Path(r"D:\xiaoyuan-activity\state\initiative_debug.log")
++            path.parent.mkdir(parents=True, exist_ok=True)
++            with path.open("a", encoding="utf-8") as handle:
++                handle.write(datetime.now().strftime("%Y-%m-%d %H:%M:%S") + " " + text + "\n")
++        except Exception:  # noqa: BLE001
++            pass
+ 
+     def consider(self, *, now: datetime | None = None, busy: bool = False) -> dict | None:
++        """带锁入口：同一时刻只允许一个决策，避免两个 tick 撞车双发。"""
++        with self._consider_lock:
++            return self._consider_inner(now=now, busy=busy)
++
++    def _consider_inner(self, *, now: datetime | None = None, busy: bool = False) -> dict | None:
+         """供 advance() 调用；任何异常都只记 failure_code，不影响聊天主链路。"""
+         if self.runtime.context is None or self.runtime.instruction is None:
+             return None
+@@ -131,6 +732,11 @@ class LifeInitiative:
+         timezone = ZoneInfo(self._settings().get("timezone") or "Asia/Shanghai")
+         local_now = now.astimezone(timezone)
+         blocked = self._blocked_reason(now, local_now, busy)
++        try:
++            _b = self._bearings(now)
++        except Exception:  # noqa: BLE001
++            _b = {}
++        self._probe(f"consider busy={busy} blocked={blocked} count={self._count} bearings={_b}")
+         if blocked is not None:
+             self.last_blocked = blocked
+             return None
+@@ -140,10 +746,19 @@ class LifeInitiative:
+             decision = self._decide(now, local_now)
+             if decision is None:
+                 return None
++            self._probe(f"decide action={decision.get('action')} target={decision.get('target')}")
+             self._publish(decision)
++            self._schedule_execute(decision)
++            self._probe(f"published source={decision.get('source_id')}")
+         except (TaskError, ValueError, KeyError) as error:
+             self.failure_code = getattr(error, "code", "life_initiative_invalid")
++            self._probe(f"error {type(error).__name__}: {error}")
++            return None
++        except Exception as error:  # noqa: BLE001
++            self.failure_code = f"life_initiative_{type(error).__name__}"
++            self._probe(f"unexpected {type(error).__name__}: {error}")
+             return None
+         self._last_at, self._count = now, self._count + 1
++        self._save_cooldown()
+         self.last_decision = decision
+-        return decision
+\ No newline at end of file
++        return decision
+

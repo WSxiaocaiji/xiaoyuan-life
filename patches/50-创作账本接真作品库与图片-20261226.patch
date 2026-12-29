@@ -1,0 +1,186 @@
+diff --git a/src/creations.py b/src/creations.py
+index 8e28373..f20e311 100644
+--- a/src/creations.py
++++ b/src/creations.py
+@@ -107,6 +107,110 @@ def record_image(title: str, file: str, *, source: str = "picture_atelier",
+     return record("drawing", title, body="", file=file, source=source, meta=meta)
+ 
+ 
++def backfill_works(db_path: str) -> list[dict]:
++    """把陪伴小屋「作品书架」里的作品补登成 writing（来源 content_v2）。"""
++    import sqlite3
++
++    added: list[dict] = []
++    con = sqlite3.connect(f"file:{Path(db_path).as_posix()}?mode=ro", uri=True)
++    try:
++        rows = con.execute(
++            """
++            SELECT w.work_id, w.title, w.work_type, w.state, v.manuscript_json,
++                   (SELECT MAX(json_extract(r.receipt_json, '$.recorded_at'))
++                      FROM content_v2_operations r
++                     WHERE r.work_id = w.work_id AND r.receipt_json IS NOT NULL)
++              FROM content_v2_works w
++              LEFT JOIN content_v2_heads h ON h.work_id = w.work_id
++              LEFT JOIN content_v2_versions v ON v.version_id = h.version_id
++             ORDER BY w.work_id
++            """
++        ).fetchall()
++    finally:
++        con.close()
++    for work_id, title, work_type, state, manuscript, recorded_at in rows:
++        try:
++            blocks = json.loads(manuscript) if manuscript else []
++        except json.JSONDecodeError:
++            blocks = []
++        body = "\n\n".join(
++            str(b.get("text") or "") if isinstance(b, dict) else str(b)
++            for b in blocks
++        ).strip()
++        created = _to_local(recorded_at or "")
++        if any(r.get("meta", {}).get("work_id") == work_id for r in _load()):
++            continue
++        entry = record(
++            "writing",
++            title or "未命名作品",
++            body=body,
++            file="",
++            source="companion.content",
++            meta={"work_id": work_id, "work_type": work_type, "state": state},
++            created_at=created,
++        )
++        if not entry.get("skipped"):
++            added.append(entry)
++    return added
++
++
++IMAGE_KIND_LABELS = {
++    "outfit": "换装图",
++    "content": "作品封面",
++    "qzone": "空间配图",
++    "native": "生成图",
++}
++
++
++def backfill_images(db_path: str) -> list[dict]:
++    """把原生图像库（native_image v2）里已生成的图补登成 drawing。"""
++    import sqlite3
++    from datetime import datetime as _dt
++
++    added: list[dict] = []
++    con = sqlite3.connect(f"file:{Path(db_path).as_posix()}?mode=ro", uri=True)
++    try:
++        rows = con.execute(
++            """
++            SELECT a.id, a.operation_id, o.request_id, o.created, a.metadata
++              FROM artifacts a
++              LEFT JOIN operations o ON o.id = a.operation_id
++             WHERE o.state = 'succeeded'
++             ORDER BY o.created
++            """
++        ).fetchall()
++    finally:
++        con.close()
++    known = {r.get("meta", {}).get("image_id") for r in _load()}
++    for image_id, operation_id, request_id, created, metadata in rows:
++        if not image_id or image_id in known:
++            continue
++        stamp = ""
++        if isinstance(created, (int, float)) and created > 0:
++            naive = _dt.fromtimestamp(float(created)).replace(tzinfo=None)
++            stamp = naive.strftime("%Y-%m-%d %H:%M:%S")
++        prefix = str(request_id or "").split("-")[0]
++        label = IMAGE_KIND_LABELS.get(prefix, "生成图")
++        entry = record(
++            "drawing",
++            label,
++            body="",
++            file="",
++            source="companion.native_image",
++            created_at=stamp,
++            meta={
++                "image_id": image_id,
++                "operation_id": operation_id,
++                "request_id": request_id,
++                "kind_prefix": prefix,
++            },
++            dedupe_key=f"image:{image_id}",
++        )
++        if not entry.get("skipped"):
++            added.append(entry)
++    return added
++
++
+ def counts_today() -> dict:
+     day = _now().strftime("%Y-%m-%d")
+     rows = [r for r in _load() if str(r.get("created_at", "")).startswith(day)]
+diff --git a/companion_v2/content/service.py b/companion_v2/content/service.py
+index d7e1994..3dcb720 100644
+--- a/companion_v2/content/service.py
++++ b/companion_v2/content/service.py
+@@ -157,6 +157,58 @@ class ContentService:
+              canonical([source.value() for source in sources]), at),
+         )
+ 
++    @staticmethod
++    def _register_creation(connection: sqlite3.Connection, work_id: str,
++                           version_id: str | None, receipt: Receipt,
++                           action: Action, at: str) -> None:
++        """把已落库的作品登记进统一创作账本（失败静默，不影响内容主流程）。"""
++        if action not in ("create", "save_candidate", "adopt", "revise"):
++            return
++        try:
++            import sys
++
++            src = r"D:\xiaoyuan-activity\src"
++            if src not in sys.path:
++                sys.path.insert(0, src)
++            import creations  # type: ignore[import-not-found]
++
++            work = connection.execute(
++                "SELECT title, work_type FROM content_v2_works WHERE work_id=?",
++                (work_id,),
++            ).fetchone()
++            body = ""
++            if version_id:
++                version = connection.execute(
++                    """SELECT manuscript_json FROM content_v2_versions
++                       WHERE work_id=? AND version_id=?""",
++                    (work_id, version_id),
++                ).fetchone()
++                if version is not None:
++                    try:
++                        blocks = json.loads(version["manuscript_json"] or "[]")
++                    except (TypeError, ValueError):
++                        blocks = []
++                    body = "\n\n".join(
++                        str(block.get("text") or "") if isinstance(block, dict) else str(block)
++                        for block in blocks
++                    ).strip()
++            creations.record(
++                "writing",
++                (work["title"] if work is not None else "未命名作品"),
++                body=body,
++                source="companion.content",
++                created_at=at,
++                meta={
++                    "work_id": work_id,
++                    "work_type": work["work_type"] if work is not None else "",
++                    "action": action,
++                    "operation_id": receipt.operation_id,
++                },
++                dedupe_key=f"{work_id}:{receipt.operation_id}",
++            )
++        except Exception:  # noqa: BLE001
++            return
++
+     @staticmethod
+     def _record(connection: sqlite3.Connection, owner: WorkOwner, call: Call,
+                 action: Action, key: str, fingerprint: str, work_id: str,
+@@ -173,6 +225,7 @@ class ContentService:
+             (owner.key, key, fingerprint, receipt.operation_id, work_id,
+              canonical(call.origin.value()), canonical(receipt.value())),
+         )
++        ContentService._register_creation(connection, work_id, version_id, receipt, action, at)
+         return receipt
+ 
+     def create(self, call: Call, owner: WorkOwner, *, operation_key: str,

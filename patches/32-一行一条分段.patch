@@ -1,0 +1,29 @@
+--- a/companion_v2/conversation/segmentation.py
++++ b/companion_v2/conversation/segmentation.py
+@@ -670,6 +670,26 @@
+         # Excess boundaries are merged, never dropped or rejected. Balanced
+         # groups avoid a short opening followed by one oversized tail.
+         parts = list(parts)
++        # 小元改：一行一条。模型习惯把动作、台词各写一行，而规则分段只认
++        # 句号和省略号，形如（动作）的括号内容还会被当引文保护、连换行一起
++        # 吞掉，导致整段被并成一条。这里先把裸换行当硬边界，再在每行内部
++        # 按句号做细切，最后仍受 max_segments / min_segment_chars 约束。
++        if (not self.llm_controlled and len(parts) == 1 and isinstance(parts[0], str)
++                and ("\n" in parts[0] or "\r" in parts[0])):
++            lines = [line.strip() for line in parts[0].splitlines() if line.strip()]
++            if len(lines) > 1:
++                pieces = []
++                for line in lines:
++                    if len(line) <= self.threshold:
++                        pieces.extend(self._merge_short_parts(
++                            self._rule_parts(line, self.max_segments)))
++                    else:
++                        pieces.append(line)
++                pieces = list(_balanced_groups(pieces, self.max_segments))
++                if self.strip_trailing_bubble_comma:
++                    return strip_trailing_bubble_commas(
++                        tuple(pieces), source="".join(pieces), enabled=True)
++                return tuple(pieces)
+         if len(parts) > self.max_segments:
+             parts = list(_balanced_groups(parts, self.max_segments))
+         within_rule_limit = sum(map(len, parts)) <= self.threshold

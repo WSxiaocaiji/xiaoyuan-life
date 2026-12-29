@@ -1,0 +1,224 @@
+diff --git a/companion_v2/role_work/life/configuration.py b/companion_v2/role_work/life/configuration.py
+index b5fa554..79cee00 100644
+--- a/companion_v2/role_work/life/configuration.py
++++ b/companion_v2/role_work/life/configuration.py
+@@ -26,7 +26,8 @@ DEFAULTS = {"enabled": False, "diary_enabled": True, "diary_time": "23:50", "tim
+             "dream_enabled": True, "dream_theme_candidates": "", "dream_mixed_themes_enabled": False,
+             "dream_intimate_theme_enabled": False, "dream_afterglow_mode": "auto",
+             # M4 一期：她自己的「接下来想做什么」；只决策与发布，执行器在后续补丁接通前不启用
+-            "initiative_enabled": False, "initiative_min_gap_minutes": 90, "initiative_daily_cap": 3,
++            "initiative_enabled": True, "initiative_min_gap_minutes": 90, "initiative_daily_cap": 3,
++            "initiative_execute_enabled": True,
+             **REST_GATE_DEFAULTS}
+ OWNER = "role.life.settings"
+ SLEEP_RHYTHM_LIMITS = {
+diff --git a/companion_v2/role_work/life/initiative.py b/companion_v2/role_work/life/initiative.py
+index 2ecc59c..ff8b99f 100644
+--- a/companion_v2/role_work/life/initiative.py
++++ b/companion_v2/role_work/life/initiative.py
+@@ -9,10 +9,12 @@ stays inside the "failure isolated + switchable off" contract of ADR-001.
+ from __future__ import annotations
+ 
+ import hashlib
++import asyncio
+ from datetime import datetime, time, timedelta
+ from zoneinfo import ZoneInfo
+ 
+ from companion_v2.execution.models import TaskError
++from . import media_bridge
+ 
+ # 她清醒的时段（本地时间）。往外的时候交给 sleep 流程，不再另起活动。
+ AWAKE_FROM = time(8, 30)
+@@ -123,6 +125,36 @@ class LifeInitiative:
+         decision["source_id"] = event.source.source_id
+         decision["at"] = event.occurred_at.isoformat()
+ 
++    def _schedule_execute(self, decision: dict) -> None:
++        """真做：把「想听/想看」交给对应插件；不阻塞主链路，失败只留痕。"""
++        if decision.get("action") not in ("listen", "watch"):
++            return
++        if not bool(self._settings().get("initiative_execute_enabled", True)):
++            decision["execution"] = {"ok": False, "reason": "execute_disabled"}
++            return
++        try:
++            loop = asyncio.get_running_loop()
++        except RuntimeError:
++            decision["execution"] = {"ok": False, "reason": "no_running_loop"}
++            return
++        loop.create_task(self._execute(decision))
++
++    async def _execute(self, decision: dict) -> None:
++        kind = "listen_music" if decision.get("action") == "listen" else "watch_video"
++        try:
++            result = await media_bridge.run(self.app, kind, decision.get("target", ""))
++        except Exception as error:  # noqa: BLE001
++            result = {"ok": False, "reason": f"executor_error:{type(error).__name__}"}
++        decision["execution"] = result
++        if not result.get("ok"):
++            return
++        summary = str(result.get("summary") or "")[:400]
++        title = str(result.get("title") or decision.get("target") or "")
++        try:
++            self.runtime.event("life_media", f"真的{('听' if kind == 'listen_music' else '看')}了《{title}》。{summary}")
++        except Exception:  # noqa: BLE001
++            pass
++
+     def consider(self, *, now: datetime | None = None, busy: bool = False) -> dict | None:
+         """供 advance() 调用；任何异常都只记 failure_code，不影响聊天主链路。"""
+         if self.runtime.context is None or self.runtime.instruction is None:
+@@ -141,9 +173,10 @@ class LifeInitiative:
+             if decision is None:
+                 return None
+             self._publish(decision)
++            self._schedule_execute(decision)
+         except (TaskError, ValueError, KeyError) as error:
+             self.failure_code = getattr(error, "code", "life_initiative_invalid")
+             return None
+         self._last_at, self._count = now, self._count + 1
+         self.last_decision = decision
+-        return decision
+\ No newline at end of file
++        return decision
+diff --git b/companion_v2/role_work/life/media_bridge.py b/companion_v2/role_work/life/media_bridge.py
+new file mode 100644
+index 0000000..db83165
+--- /dev/null
++++ b/companion_v2/role_work/life/media_bridge.py
+@@ -0,0 +1,137 @@
++"""她真的去做：把「想听/想看」交给具体插件执行。
++
++设计原则
++- 不假装：调不通就返回 ok=False，让 initiative 记失败原因，而不是伪造一条"做了"。
++- 不复制：听歌用 `astrbot_plugin_netease_me` 的 Ncm 客户端与印象分析，看片用
++  `astrbot_plugin_video_watch` 的 `VideoWatchService.watch_ref`。
++- 不打扰聊天：全程不构造假消息事件、不发消息，只取"她自己的观感素材"。
++"""
++
++from __future__ import annotations
++
++import asyncio
++from typing import Any
++
++
++def _resolve_ctx(app):
++    """从插件内部对象找出 AstrBot Context（能 get_all_stars 的那个）。"""
++    if app is None:
++        return None
++    if callable(getattr(app, "get_all_stars", None)):
++        return app
++    for path in (("context",), ("host", "context"), ("controller", "context"),
++                 ("integration", "context"), ("runtime", "context"), ("_context",)):
++        obj = app
++        for name in path:
++            obj = getattr(obj, name, None)
++            if obj is None:
++                break
++        if callable(getattr(obj, "get_all_stars", None)):
++            return obj
++    return None
++
++async def _find_star(ctx: Any, plugin_name: str) -> Any | None:
++    """按插件名找已加载的 star 实例。"""
++    try:
++        getter = getattr(ctx, "get_all_stars", None)
++        stars = getter() if callable(getter) else []
++    except Exception:  # noqa: BLE001
++        return None
++    for star in stars or []:
++        meta = getattr(star, "metadata", None)
++        if getattr(meta, "name", "") == plugin_name:
++            return star
++    return None
++
++
++async def listen(ctx: Any, hint: str = "") -> dict:
++    """听一首歌：搜 -> 取歌词与热评 -> 交给插件的印象分析。
++
++    返回 {ok, title, artists, song_id, summary, reason}。
++    """
++    star = await _find_star(ctx, "astrbot_plugin_netease_me")
++    if star is None:
++        return {"ok": False, "reason": "netease_plugin_missing"}
++    try:
++        client = star._client()
++        keyword = (hint or "随便听听").strip()[:24]
++        songs = await client.search_songs(keyword, limit=5)
++        if not songs:
++            return {"ok": False, "reason": "no_search_result", "keyword": keyword}
++        chosen = None
++        for s in songs:
++            try:
++                urls = await client.song_url(int(s.get("id")))
++            except Exception:  # noqa: BLE001
++                urls = {}
++            if urls and urls.get("url"):
++                chosen = s
++                break
++        chosen = chosen or songs[0]
++        sid = int(chosen.get("id"))
++        text, meta = await star._impression(sid, None)
++        try:
++            await client.scrobble(sid, seconds=180, source_id=0)
++        except Exception:  # noqa: BLE001
++            pass
++        return {
++            "ok": True,
++            "song_id": sid,
++            "title": str(chosen.get("name") or meta.get("song") or ""),
++            "artists": str(chosen.get("artists") or ""),
++            "summary": str(text or "")[:600],
++        }
++    except Exception as exc:  # noqa: BLE001
++        return {"ok": False, "reason": f"listen_failed:{type(exc).__name__}"}
++
++
++async def watch(ctx: Any, hint: str = "") -> dict:
++    """看一段视频：交给 video_watch 的 watch_ref 取回摘要与画面描述。
++
++    hint 可以是 BV 号 / 链接 / 分享文案；空值交给插件按热度挑。
++    """
++    star = await _find_star(ctx, "astrbot_plugin_video_watch")
++    if star is None:
++        return {"ok": False, "reason": "video_watch_plugin_missing"}
++    reactive = getattr(star, "reactive", None)
++    if reactive is None:
++        return {"ok": False, "reason": "video_watch_not_initialized"}
++    target = (hint or "").strip()
++    try:
++        if not target:
++            hot = getattr(reactive, "hot_candidates", None)
++            if callable(hot):
++                cands = await hot(platform="bilibili", limit=5)
++            else:
++                cands = []
++            refs = []
++            for c in cands or []:
++                url = getattr(c, "share_url", None) or getattr(c, "url", None)
++                if url:
++                    refs.append(str(url))
++            if not refs:
++                return {"ok": False, "reason": "no_candidate"}
++            target = refs[0]
++        res = await reactive.watch_ref(target, source_channel="initiative", collect_thumbs=False)
++        digest = getattr(res, "digest", None)
++        block = ""
++        try:
++            block = digest.to_prompt_block(max_chars=900) if digest is not None else ""
++        except Exception:  # noqa: BLE001
++            block = ""
++        return {
++            "ok": True,
++            "title": str(getattr(digest, "title", "") or ""),
++            "url": str(getattr(digest, "share_url", "") or target),
++            "summary": str(block or "")[:900],
++        }
++    except Exception as exc:  # noqa: BLE001
++        return {"ok": False, "reason": f"watch_failed:{type(exc).__name__}"}
++
++
++async def run(ctx: Any, kind: str, hint: str = "") -> dict:
++    if kind == "listen_music":
++        return await listen(ctx, hint)
++    if kind == "watch_video":
++        return await watch(ctx, hint)
++    return {"ok": False, "reason": "unsupported_kind"}

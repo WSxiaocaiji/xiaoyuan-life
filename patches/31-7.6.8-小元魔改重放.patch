@@ -1,0 +1,191 @@
+# 补丁 31：private_companion 7.6.8 上的小元本地改动（2026-12-24 重放，含念想开关面板）
+
+# 基线：上游 7.6.8 main 快照
+
+# 新增文件 companion_v2/role_work/life/initiative.py（149 行）需单独拷贝。
+
+
+--- a/companion_v2/role_work/life/configuration.py
++++ b/companion_v2/role_work/life/configuration.py
+@@ -24,8 +24,10 @@
+             "reading_enabled": False, "reading_share_in_group": False, "derive_enabled": True,
+             "diary_style_prompt": "",
+             "dream_enabled": True, "dream_theme_candidates": "", "dream_mixed_themes_enabled": False,
+             "dream_intimate_theme_enabled": False, "dream_afterglow_mode": "auto",
++            # M4 一期：她自己的「接下来想做什么」；只决策与发布，执行器在后续补丁接通前不启用
++            "initiative_enabled": False, "initiative_min_gap_minutes": 90, "initiative_daily_cap": 3,
+             **REST_GATE_DEFAULTS}
+ OWNER = "role.life.settings"
+ SLEEP_RHYTHM_LIMITS = {
+     "sleepy_minutes": (10, 240),
+
+--- a/companion_v2/role_work/life/runtime.py
++++ b/companion_v2/role_work/life/runtime.py
+@@ -42,8 +42,9 @@
+     classify_calendar_alarm as _classify_calendar_alarm,
+ )
+ from .calendar_work import require_window, reserve_routine_slot, routine_for
+ from .configuration import GROUP, target_for, values
++from .initiative import LifeInitiative
+ from .dream_fragments import (
+     DreamFragmentPool,
+     apply_post_wake_energy_delta,
+     compute_dream_energy_delta,
+@@ -145,8 +146,10 @@
+         self.next_reading_at = None
+         self.failure_code = None
+         self._closed = False
+         self._retired = False
++        # M4 一期：念想层懒加载（只在 advance 里实例化，方便测试与回滚）
++        self.initiative = None
+ 
+     @staticmethod
+     def _route(context):
+         scope = context.scope
+@@ -1349,8 +1352,12 @@
+                             self.start_sleep("daily-nap-" + today, 25, label=default_sleep_title("nap"), sleep_kind="nap")
+                             return
+             if not busy and not self.in_bedtime_quiet_window(now):
+                 self.advance_calendar_work(None, now)
++            # M4 一期：让她自己决定要不要做点什么；失败只落在 initiative.failure_code，不影响主链路
++            if self.initiative is None:
++                self.initiative = LifeInitiative(self)
++            self.initiative.consider(now=now, busy=busy)
+         except (TaskError, ValueError, KeyError) as error:
+             self.failure_code = error.code if isinstance(error, TaskError) else "life_configuration_invalid"
+             self.cancel_running()
+ 
+
+--- a/companion_v2/proactive/service.py
++++ b/companion_v2/proactive/service.py
+@@ -679,9 +679,9 @@
+         try:
+             raw = reader(
+                 context,
+                 query=query,
+-                purpose="recall",
++                purpose="proactive",
+                 limit=EXTERNAL_MEMORY_LIMIT,
+                 max_chars=EXTERNAL_MEMORY_MAX_CHARS,
+             )
+             if inspect.isawaitable(raw):
+
+--- a/companion_v2/together/novel_library.py
++++ b/companion_v2/together/novel_library.py
+@@ -17,8 +17,10 @@
+ from urllib.parse import unquote
+ import uuid
+ import zipfile
+ from xml.etree import ElementTree
++
++from companion_v2.storage.fs_paths import ensure_dir, fs_path
+ 
+ MAX_EPUB_DECOMPRESSED_BYTES = 64 * 1024 * 1024
+ 
+ 
+@@ -145,20 +147,20 @@
+     """UTF-8 novel storage with chapter-level progress and spoiler-safe FTS retrieval."""
+ 
+     def __init__(self, data_dir: Path, *, max_upload_mb: int = 40) -> None:
+         self.data_dir = Path(data_dir)
+-        self.data_dir.mkdir(parents=True, exist_ok=True)
++        ensure_dir(self.data_dir)
+         self.books_dir = self.data_dir / "books"
+-        self.books_dir.mkdir(parents=True, exist_ok=True)
++        ensure_dir(self.books_dir)
+         self.database_path = self.data_dir / "novel_library.sqlite3"
+         self.max_upload_bytes = max(1, min(int(max_upload_mb or 40), 200)) * 1024 * 1024
+         self._lock = threading.RLock()
+         self._chapter_list_cache: OrderedDict[str, tuple[tuple[int, str, int], ...]] = OrderedDict()
+         self._chapter_cache: OrderedDict[tuple[str, int], dict[str, Any]] = OrderedDict()
+         self._initialize()
+ 
+     def _connect(self) -> sqlite3.Connection:
+-        connection = sqlite3.connect(self.database_path, timeout=20.0)
++        connection = sqlite3.connect(fs_path(self.database_path), timeout=20.0)
+         connection.row_factory = sqlite3.Row
+         connection.execute("PRAGMA foreign_keys = ON")
+         return connection
+ 
+
+--- a/astrbot_host/native_extensions/image_native/output_configuration.py
++++ b/astrbot_host/native_extensions/image_native/output_configuration.py
+@@ -105,8 +105,20 @@
+     for name in ("sd_webui", "comfyui"):
+         connection = config.get(name)
+         if isinstance(connection, dict) and connection.get("base_url"):
+             budget = max(budget, _configured_timeout(connection.get("timeout_seconds")))
++    # [小元运维补丁] v2 两种调用形态都要认：
++    #   1) config 直接是连接块（adapter 传的是 backend.config，含 base_url / timeout_seconds）
++    #   2) config 是插件配置（含 native_v2.output.<name>）
++    budget = max(budget, _configured_timeout(config.get("timeout_seconds")))
++    native = config.get("native_v2")
++    if isinstance(native, dict):
++        output = native.get("output")
++        if isinstance(output, dict):
++            for name in ("comfyui", "sd_webui"):
++                connection = output.get(name)
++                if isinstance(connection, dict) and connection.get("base_url"):
++                    budget = max(budget, _configured_timeout(connection.get("timeout_seconds")))
+     return min(MAX_TASK_TIMEOUT_SECONDS, budget)
+ 
+ 
+ def _configured_timeout(value) -> int:
+
+--- a/companion_v2/product/__init__.py
++++ b/companion_v2/product/__init__.py
+@@ -3,9 +3,9 @@
+ from typing import Any
+ 
+ PRODUCT_ID = "private_companion.v2"
+ PRODUCT_DISPLAY_NAME = "我会永远陪着你"
+-PRODUCT_VERSION = "7.6.8"
++PRODUCT_VERSION = "7.6.8+xiaoyuan"
+ PROTOCOL_VERSION = "companion.public-extension.v1"
+ 
+ 
+ CORE_COMPONENTS: tuple[dict[str, Any], ...] = (
+
+--- a/pages/日记与生活/workspace.html
++++ b/pages/日记与生活/workspace.html
+@@ -113,8 +113,12 @@
+           <label>睡眠时长（分钟）<input id="sleep_minutes" type="number" min="1" max="1440" value="480" required></label>
+           <label class="check"><input id="reading_enabled" type="checkbox">自动阅读书架中的待读片段</label>
+           <label class="check"><input id="reading_share_in_group" type="checkbox">允许在群聊及其他窗口提及已读书目摘要</label>
+           <label class="check"><input id="derive_enabled" type="checkbox">正文保存后提取摘要与梦境碎片</label>
++          <label class="check"><input id="initiative_enabled" type="checkbox">允许她自己决定做点什么（听一会儿 / 看一会儿 / 歇一会儿）</label>
++          <label>两次念想的最小间隔（分钟）<input id="initiative_min_gap_minutes" type="number" min="0" max="1440" value="90" required>
++            <small class="muted">只在生活日程开启、且当前没有别的例行任务在跑时才会起念；一期只记录想法，不会真的播放。</small></label>
++          <label>每天最多起念次数<input id="initiative_daily_cap" type="number" min="0" max="24" value="3" required></label>
+         </div>
+         <div class="form-footer"><p class="muted">自动入睡需同时开启生活日程总开关和「按角色作息自动入睡」，并有已授权的私聊执行窗口；角色状态页的睡眠状态模拟是另一项设置。作息按角色共享。</p>
+           <button class="primary" type="submit">保存设置</button></div>
+       </form>
+
+--- a/pages/日记与生活/app.js
++++ b/pages/日记与生活/app.js
+@@ -118,10 +118,10 @@
+         if (!busy && !document.hidden) load(true, true);
+       }, delay);
+     }
+   }
+-  const booleanFields = ["enabled", "diary_enabled", "sleep_enabled", "reading_enabled", "reading_share_in_group", "derive_enabled"];
+-  const configFields = [...booleanFields, "timezone", "diary_time", "timezone_mode", "sleep_time", "sleep_timezone", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes"];
++  const booleanFields = ["enabled", "diary_enabled", "sleep_enabled", "reading_enabled", "reading_share_in_group", "derive_enabled", "initiative_enabled"];
++  const configFields = [...booleanFields, "timezone", "diary_time", "timezone_mode", "sleep_time", "sleep_timezone", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes", "initiative_min_gap_minutes", "initiative_daily_cap"];
+   const date = value => value ? new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" }).format(new Date(value)) : "—";
+   const kind = item => item.kind === "dream" ? "梦境" : "日记";
+   const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+   function formatLocalIsoDate(now = new Date(), tz = "") {
+@@ -981,9 +981,9 @@
+       configFields.forEach(k => {
+         const el = $(k);
+         if (!el) return;
+         if (k === "timezone_mode" && el.value === currentTzMode) return;
+-        changes[k] = booleanFields.includes(k) ? el.checked : ["sleep_minutes", "sleep_variation_minutes", "sleep_window_minutes"].includes(k) ? Number(el.value) : el.value;
++        changes[k] = booleanFields.includes(k) ? el.checked : ["sleep_minutes", "sleep_variation_minutes", "sleep_window_minutes", "initiative_min_gap_minutes", "initiative_daily_cap"].includes(k) ? Number(el.value) : el.value;
+       });
+       send("configure", { changes, edit_token: state.edit_token });
+     } catch (error) { notice(error?.message || "保存失败，请刷新后重试。", true); }
+   });
+

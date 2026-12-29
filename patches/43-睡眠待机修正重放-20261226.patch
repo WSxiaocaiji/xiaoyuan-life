@@ -1,0 +1,63 @@
+diff --git a/body_clock.py b/body_clock.py
+index 8a339b8..41e5be1 100644
+--- a/body_clock.py
++++ b/body_clock.py
+@@ -38,6 +38,34 @@ _WORKLOAD_TABLES = frozenset({
+ })
+ _WORKLOAD_CACHE_BUCKET_SECONDS = 60
+ MAX_RESUME_EXTENSION_MINUTES = 45
++
++# 小元补丁：电脑待机（Modern Standby）期间进程冻结、墙钟照走，睡眠记账会漏。
++# 用墙钟与单调钟的差值突变识别待机窗口，恢复后把这段补回睡眠。
++_SUSPEND_MIN_SECONDS = 180
++_CLOCK_PROBE = None  # (wall, mono)
++_LAST_SUSPEND = None  # (wall_end, seconds)
++
++
++def _probe_clock(wall):
++    global _CLOCK_PROBE, _LAST_SUSPEND
++    import time as _time
++    mono = _time.monotonic()
++    prev = _CLOCK_PROBE
++    _CLOCK_PROBE = (wall, mono)
++    if prev is None:
++        return
++    drift = (wall - prev[0]) - (mono - prev[1])
++    if drift >= _SUSPEND_MIN_SECONDS:
++        _LAST_SUSPEND = (wall, drift)
++
++
++def suspended_between(start, end):
++    if _LAST_SUSPEND is None:
++        return 0
++    end_wall, seconds = _LAST_SUSPEND
++    begin_wall = end_wall - seconds
++    overlap = min(end_wall, end.timestamp()) - max(begin_wall, start.timestamp())
++    return max(0, round(overlap))
+ MAX_ACTIVE_CHAT_PAUSE_MINUTES = 180
+ CALENDAR_WORKLOAD_PER_MINUTE = 0.06
+ CALENDAR_WORKLOAD_MAX = 24.0
+@@ -485,6 +513,7 @@ class RoleBodyClock:
+ 
+     def profile(self, context, *, now=None, sleep_enabled=None):
+         now = now or self.tasks.now()
++        _probe_clock(now.timestamp())
+         enabled = self._sleep_enabled(context) if sleep_enabled is None else bool(sleep_enabled)
+         return sleep_profile(
+             self.episodes(context, now=now, horizon_days=SLEEP_DEBT_HORIZON_DAYS),
+@@ -712,6 +741,15 @@ class RoleBodyClock:
+                         if remaining <= 0
+                         else "中断已超出本段睡眠续睡上限，自然结束本次睡眠"
+                     )
++                    # 小元补丁：若这段跨过了电脑待机，冻结期间的睡眠没记上，按实际时长补齐。
++                    suspend = suspended_between(activity.updated_at, at) if remaining > 0 else 0
++                    if suspend:
++                        missed = max(0, round((at - activity.updated_at).total_seconds()))
++                        finished_receipt = replace(
++                            finished_receipt,
++                            slept_seconds=min(172800, finished_receipt.slept_seconds + missed),
++                        )
++                        checkpoint += "（检测到电脑待机，未计入的睡眠已按实际时长补齐）"
+                     changed = self.life.transition_activity(activity.activity_id, owner=role_owner(context),
+                         expected_revision=activity.revision, state=State.COMPLETED,
+                         operation_id="sleep-finish-short-" + digest([activity.activity_id, activity.revision]),

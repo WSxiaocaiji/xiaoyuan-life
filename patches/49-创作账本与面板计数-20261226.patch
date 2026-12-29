@@ -1,0 +1,208 @@
+diff --git a/src/creations.py b/src/creations.py
+index e69de29..03860a2 100644
+--- a/src/creations.py
++++ b/src/creations.py
+@@ -0,0 +1,105 @@
++"""草稿：把「她自己做出来的东西」收成一本账（state/creations/index.jsonl）。
++
++只做三件事：登记一条产出、把已有产出补登记、按天统计。
++正文留在原处（writings/*.md、日后画板画廊），账本里记住路径与摘要。
++"""
++
++from __future__ import annotations
++
++import json
++from datetime import datetime
++from pathlib import Path
++
++STATE = Path(__file__).resolve().parent.parent / "state"
++CREATIONS = STATE / "creations"
++INDEX = CREATIONS / "index.jsonl"
++WRITINGS = STATE / "writings"
++
++
++def _now() -> datetime:
++    return datetime.now()
++
++
++def _load() -> list[dict]:
++    if not INDEX.exists():
++        return []
++    rows = []
++    for line in INDEX.read_text(encoding="utf-8").splitlines():
++        line = line.strip()
++        if not line:
++            continue
++        try:
++            rows.append(json.loads(line))
++        except json.JSONDecodeError:
++            continue
++    return rows
++
++
++def record(kind: str, title: str, *, body: str = "", file: str = "",
++           source: str = "", meta: dict | None = None,
++           created_at: str = "") -> dict:
++    """登记一条产出，返回账本条目。同一 file 不重复登记。"""
++    CREATIONS.mkdir(parents=True, exist_ok=True)
++    rows = _load()
++    if file and any(r.get("file") == file for r in rows):
++        return {"skipped": True, "file": file}
++    created = _now()
++    if created_at:
++        created = datetime.strptime(created_at[:19], "%Y-%m-%d %H:%M:%S")
++    entry = {
++        "id": created.strftime("%Y%m%d-%H%M%S-") + f"{len(rows) + 1:03d}",
++        "kind": kind,
++        "title": (title or "未命名").strip()[:40],
++        "created_at": created.strftime("%Y-%m-%d %H:%M:%S"),
++        "source": source,
++        "chars": len(body),
++        "excerpt": body.strip()[:120],
++        "file": file,
++        "meta": meta or {},
++    }
++    with INDEX.open("a", encoding="utf-8") as fh:
++        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
++    return entry
++
++
++def backfill_writings() -> list[dict]:
++    """把 state/writings/*.md 补登成 writing 类产出。"""
++    added = []
++    if not WRITINGS.exists():
++        return added
++    for path in sorted(WRITINGS.glob("*.md")):
++        text = path.read_text(encoding="utf-8")
++        title = "随笔"
++        body = text
++        for line in text.splitlines():
++            if line.startswith("# "):
++                title = line[2:].strip() or title
++                body = text.split("\n", 1)[1].strip() if "\n" in text else ""
++                break
++        mtime = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
++        entry = record("writing", title, body=body, file=str(path),
++                       source="shadow_engine.write", created_at=mtime,
++                       meta={"bytes": path.stat().st_size})
++        if not entry.get("skipped"):
++            added.append(entry)
++    return added
++
++
++def record_image(title: str, file: str, *, source: str = "picture_atelier",
++                 meta: dict | None = None) -> dict:
++    """登记一张画（等画板接好之后由画板侧调用）。"""
++    return record("drawing", title, body="", file=file, source=source, meta=meta)
++
++
++def counts_today() -> dict:
++    day = _now().strftime("%Y-%m-%d")
++    rows = [r for r in _load() if str(r.get("created_at", "")).startswith(day)]
++    by_kind: dict[str, int] = {}
++    for r in rows:
++        by_kind[r.get("kind", "?")] = by_kind.get(r.get("kind", "?"), 0) + 1
++    return {"date": day, "total": len(rows), "by_kind": by_kind}
++
++
++if __name__ == "__main__":
++    added = backfill_writings()
++    print(json.dumps({"added": len(added), "today": counts_today()}, ensure_ascii=False))
+diff --git a/src/shadow_engine.py b/src/shadow_engine.py
+index 1166e54..be06fe8 100644
+--- a/src/shadow_engine.py
++++ b/src/shadow_engine.py
+@@ -868,6 +868,13 @@ def act(plan: dict, recent_text: str = "", provider_id: str | None = None) -> tu
+             payload = {"title": title, "body": body[:4000], "chars": len(body),
+                        "excerpt": body[:120], "file": str(path)}
+             _write_candidate("writing", payload)
++            try:  # 顺手登记进统一创作账本（state/creations/index.jsonl）
++                from creations import record as _record_creation
++                _record_creation("writing", title, body=body, file=str(path),
++                                 source="shadow_engine.write",
++                                 created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
++            except Exception:  # noqa: BLE001
++                pass
+             note = {"title": title, "chars": len(body), "file": str(path),
+                     "excerpt": body[:200]}
+             note["memory"] = _remember("writing", payload)
+diff --git a/plugins/astrbot_plugin_self_activity/main.py b/plugins/astrbot_plugin_self_activity/main.py
+index 70a5815..64d1727 100644
+--- a/plugins/astrbot_plugin_self_activity/main.py
++++ b/plugins/astrbot_plugin_self_activity/main.py
+@@ -572,6 +572,30 @@ class SelfActivityPlugin(Star):
+         for endpoint, handler, methods, desc in apis:
+             self.context.register_web_api(f"/{PLUGIN_NAME}/{endpoint}", handler, methods, desc)
+ 
++    def _creations_stats(self) -> dict:
++        """统一创作账本（state/creations/index.jsonl）的今日 / 累计件数。"""
++        path = Path(DEFAULT_ACTIVITY_DIR) / "state" / "creations" / "index.jsonl"
++        today = 0
++        total = 0
++        kinds: dict = {}
++        try:
++            if path.exists():
++                rows = [
++                    json.loads(line)
++                    for line in path.read_text(encoding="utf-8").splitlines()
++                    if line.strip()
++                ]
++                day = _today()
++                for row in rows:
++                    total += 1
++                    if str(row.get("created_at", "")).startswith(day):
++                        today += 1
++                        kind = str(row.get("kind") or "?")
++                        kinds[kind] = kinds.get(kind, 0) + 1
++        except Exception:  # noqa: BLE001
++            pass
++        return {"today": today, "total": total, "by_kind": kinds}
++
+     async def page_overview(self):
+         energy = self._energy_map()
+         today_rows = self._rows("WHERE date(ts) = ?", (_today(),), limit=500)
+@@ -590,6 +614,7 @@ class SelfActivityPlugin(Star):
+             if "acted" in companion:
+                 acted_count = int(companion["acted"])
+         memories = self._read_jsonl(self.memory_log, limit=5000)
++        creations = self._creations_stats()
+         recent = [self._decorate(r, energy) for r in self._rows("", (), limit=12)]
+         return json_response(
+             {
+@@ -601,6 +626,8 @@ class SelfActivityPlugin(Star):
+                     "week": len(week_rows),
+                     "week_acted": sum(1 for r in week_rows if r.get("status") == "acted"),
+                     "memories": len(memories),
++                    "creations_today": creations["today"],
++                    "creations_total": creations["total"],
+                     "last_at": recent[0]["ts"] if recent else "",
+                 },
+                 "budget": self._budget_payload(),
+@@ -840,4 +867,4 @@ class SelfActivityPlugin(Star):
+             f"今天起念 {today} 次（上限 {budget['decide_cap']}）、真做了 {acted} 次（上限 {budget['act_cap']}）。",
+             f"记忆里一共有 {memories} 条她自己活动留下的记录。",
+         ]
+-        yield MessageChain([Plain("\n".join(lines))])
+\ No newline at end of file
++        yield MessageChain([Plain("\n".join(lines))])
+diff --git a/plugins/astrbot_plugin_self_activity/pages/console/index.html b/plugins/astrbot_plugin_self_activity/pages/console/index.html
+index 55c6561..0a57ebc 100644
+--- a/plugins/astrbot_plugin_self_activity/pages/console/index.html
++++ b/plugins/astrbot_plugin_self_activity/pages/console/index.html
+@@ -316,7 +316,8 @@
+       { label: "今天起的念头", value: s.today || 0, sub: "近七天 " + (s.week || 0) + " 次" },
+       { label: "真去做", value: s.today_acted || 0, sub: "近七天 " + (s.week_acted || 0) + " 次" },
+       { label: "发呆", value: s.today_idle || 0, sub: "什么都不干也算数" },
+-      { label: "留下的记忆", value: s.memories || 0, sub: "她自己活动写成" },
++{ label: "留下的记忆", value: s.memories || 0, sub: "她自己活动写成" },
++{ label: "今日创作", value: s.creations_today || 0, sub: "累计 " + (s.creations_total || 0) + " 件" },
+       { label: "今日额度", value: (b.used || 0) + " / " + (b.decide_cap || b.cap || 0), sub: "起念；真做 " + (b.acted || 0) + " / " + (b.act_cap || 0) }
+     ];
+     document.getElementById("statsRow").innerHTML = cards.map(function (c) {
+@@ -604,4 +605,4 @@
+ })();
+ </script>
+ </body>
+-</html>
+\ No newline at end of file
++</html>

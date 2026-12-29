@@ -1,0 +1,115 @@
+diff --git a/main.py b/main.py
+--- a/main.py
++++ b/main.py
+@@ -24,6 +24,14 @@
+ VERSION = "0.1.0"
+ DEFAULT_ACTIVITY_DIR = r"D:\xiaoyuan-activity"
+ BUDGET_FILE = "budget.json"
++
++# 小元补丁（2026-12-26）：真做花销以前永远显示 ¥0.0000 —— `state\usage_log.jsonl` 只有影子引擎
++# 写的 scope="decide" 行，真做那几次（看视频）的模型花销从来没进过这本账。
++# 这里补一条估算通道：真做次数按 plugin_acts.jsonl 流水数，花销按视频插件的 token 估数折算，
++# 页面本来就有「按模型单价估算，误差以账单为准」这行说明，不额外改动前端。
++VIDEO_WATCH_PLUGIN = "astrbot_plugin_video_watch"
++VIDEO_WATCH_DB = "video_watch.sqlite3"
++ACT_USAGE_INPUT_SHARE = 0.85  # 视频理解以图像/文本入参为主，输出很短
+ 
+ ACTION_LABELS = {
+     "watch_video": "看视频",
+@@ -460,16 +468,93 @@
+             }
+             for r in rows[-20:]
+         ]
++        out_today = _summary(day.get(today, {}))
++        out_week = _summary(week)
++        act_est = self._act_usage_estimate()
++        for target, est in ((out_today, act_est["today"]), (out_week, act_est["week"])):
++            target["act"] = est
++            target["total"]["calls"] += est["calls"]
++            target["total"]["cost"] = round(target["total"]["cost"] + est["cost"], 6)
+         return {
+-            "today": _summary(day.get(today, {})),
+-            "week": _summary(week),
++            "today": out_today,
++            "week": out_week,
+             "recent": list(reversed(recent)),
+-            "has_log": bool(rows),
++            "has_log": bool(rows) or bool(act_est["today"]["calls"]),
+             "path": str(self.usage_log),
++            "act_source": act_est["today"]["source"],
+             "price": {
+                 "in": float(self._cfg("price_in", 0.001) or 0.001),
+                 "out": float(self._cfg("price_out", 0.004) or 0.004),
+             },
++        }
++
++    def _act_usage_estimate(self) -> dict:
++        """真做那一栏的估算：次数来自 plugin_acts.jsonl，花销按视频插件的 token 估数折算。
++
++        口径说明：视频插件把每次观看的 token 估数记在 daily_usage.tokens_est，
++        没拆入参/出参，所以这里按 ACT_USAGE_INPUT_SHARE 估一个混合单价；
++        读不到库时宁可算 0 也不瞎猜。
++        """
++        state = Path(DEFAULT_ACTIVITY_DIR) / "state"
++        today = _today()
++        cutoff = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
++        counts = {"today": 0, "week": 0}
++        acts_path = state / "plugin_acts.jsonl"
++        if acts_path.exists():
++            try:
++                with acts_path.open("r", encoding="utf-8-sig") as fh:
++                    for line in fh:
++                        line = line.strip()
++                        if not line.startswith("{"):
++                            continue
++                        try:
++                            row = json.loads(line)
++                        except json.JSONDecodeError:
++                            continue
++                        day_ts = str(row.get("ts") or "")[:10]
++                        if day_ts == today:
++                            counts["today"] += 1
++                        if day_ts >= cutoff:
++                            counts["week"] += 1
++            except OSError:
++                pass
++        tokens = {"today": 0, "week": 0}
++        source = "video_watch.daily_usage.tokens_est"
++        db_path = self.data_dir.parent / VIDEO_WATCH_PLUGIN / VIDEO_WATCH_DB
++        if db_path.exists():
++            try:
++                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2)
++                try:
++                    for day_ts, estimate in conn.execute("SELECT date, tokens_est FROM daily_usage"):
++                        key = str(day_ts or "")[:10]
++                        value = max(0, int(estimate or 0))
++                        if key == today:
++                            tokens["today"] += value
++                        if key >= cutoff:
++                            tokens["week"] += value
++                finally:
++                    conn.close()
++            except sqlite3.Error:
++                source = "video_watch.daily_usage（读不到，真做花销按 0 计）"
++        else:
++            source = "video_watch.daily_usage（还没装视频插件，真做花销按 0 计）"
++        price_in = float(self._cfg("price_in", 0.001) or 0.001)
++        price_out = float(self._cfg("price_out", 0.004) or 0.004)
++        blended = price_in * ACT_USAGE_INPUT_SHARE + price_out * (1 - ACT_USAGE_INPUT_SHARE)
++
++        def _bucket(token_total: int, calls: int) -> dict:
++            return {
++                "calls": calls,
++                "cost": round(token_total / 1000 * blended, 6),
++                "prompt_tokens": token_total,
++                "completion_tokens": 0,
++                "estimated": True,
++                "source": source,
++            }
++
++        return {
++            "today": _bucket(tokens["today"], counts["today"]),
++            "week": _bucket(tokens["week"], counts["week"]),
+         }
+ 
+     # ================================================================ web api

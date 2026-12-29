@@ -1,0 +1,54 @@
+--- a/astrbot_plugin_private_companion/companion_v2/proactive/material_pool.py
++++ b/astrbot_plugin_private_companion/companion_v2/proactive/material_pool.py
+@@ -12,6 +12,7 @@
+ from .events import SOURCE_OWNER as ACTIVITY_OWNER
+ from .growth_events import SOURCE_OWNER as GROWTH_OWNER
+ from .journal_events import JOURNAL_SOURCE_OWNER
++from companion_v2.role_work.life.configuration import GROUP as LIFE_SOURCE_OWNER
+ from .news_events import SOURCE_OWNER as NEWS_OWNER
+ from .official_alert_events import SOURCE_OWNER as ALERT_OWNER
+ from .reminiscence_events import SOURCE_OWNER as REMINISCENCE_OWNER
+@@ -33,6 +34,7 @@
+     "reality.location": ("环境与状态", "环境与状态变化"),
+     NEWS_OWNER: ("资讯", "外部资讯"),
+     SCREEN_OWNER: ("屏幕观察", "已授权屏幕观察"),
++    LIFE_SOURCE_OWNER: ("生活记录", "她自己做的事"),
+ }
+ SOURCE_LABELS = {
+     ACTIVITY_OWNER: "角色活动回执",
+@@ -47,6 +49,7 @@
+     "reality.location": "手机位置",
+     NEWS_OWNER: "资讯源",
+     SCREEN_OWNER: "授权屏幕回执",
++    LIFE_SOURCE_OWNER: "她的生活",
+ }
+ # Stored alerts carry the CAP severity enum, but the material page is for
+ # administrators. Reuse the wording the management UI already shows for the
+@@ -105,6 +108,8 @@
+         body = json.loads(record.payload)
+     except (TypeError, ValueError):
+         return None
++    if isinstance(body, str):
++        body = {"passage": body}
+     if not isinstance(body, dict):
+         return None
+     body.pop("_receipt", None)
+@@ -133,6 +138,18 @@
+         detail = _text(body.get("progress_note") or body.get("description") or body.get("meaning"))
+         note = ""
+         expires_at = record.reference.issued_at + timedelta(seconds=settings.get("event_max_age_seconds", 3600))
++    elif owner == LIFE_SOURCE_OWNER:
++        life_age = int(settings.get("life_event_max_age_seconds", 21600) or 21600)
++        if at >= record.reference.issued_at + timedelta(seconds=life_age):
++            return None
++        text = _text(body.get("passage"), 240)
++        if not text:
++            return None
++        title = "她刚做的事 · " + text[:28]
++        detail = text
++        note = ""
++        expires_at = record.reference.issued_at + timedelta(
++            seconds=settings.get("event_max_age_seconds", 3600))
+     elif owner == JOURNAL_SOURCE_OWNER:
+         if at >= record.reference.issued_at + timedelta(seconds=settings.get("event_max_age_seconds", 3600)):
+             return None

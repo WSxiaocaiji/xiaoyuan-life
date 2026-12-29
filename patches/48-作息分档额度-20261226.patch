@@ -1,0 +1,173 @@
+diff --git a/companion_v2/role_work/life/initiative.py b/companion_v2/role_work/life/initiative.py
+index 258a691..1a28822 100644
+--- a/companion_v2/role_work/life/initiative.py
++++ b/companion_v2/role_work/life/initiative.py
+@@ -25,6 +25,13 @@ from . import media_bridge
+ AWAKE_FROM = time(8, 30)
+ AWAKE_TO = time(23, 30)
+ 
++# 作息分档：把一天切成早/午/晚三段，额度按生活节律放，而不是上午就把一天的心思用完。
++# (起始小时, 结束小时, 占日额度的比例)；日额度是 budget.json 的 decide_cap。
++INITIATIVE_SLOTS = ((8, 12, 0.30), (12, 18, 0.35), (18, 24, 0.35))
++# 本时段额度用尽后，只放行「强契机」：权重达到这条线，或属于下面这些天然要紧的种类。
++INITIATIVE_STRONG_WEIGHT = 0.6
++INITIATIVE_STRONG_KINDS = frozenset({"unfinished", "chat", "novel"})
++
+ # 想做的事只有这几种；rest 表示"什么都不做"，也算一个正当的决定。
+ ACTIONS = ("listen", "watch", "read", "browse", "rest")
+ 
+@@ -391,7 +398,8 @@ class LifeInitiative:
+         bearings = self._bearings(now)
+         try:
+             from . import triggers
+-            hits = triggers.scan({}, recent_decision=self._recent_decision)
++            # 先预扫不落 watermark：时段额度够不上时，这次念头要能留给下一段再提。
++            hits = triggers.scan({}, recent_decision=self._recent_decision, persist=False)
+         except Exception as error:  # noqa: BLE001
+             hits = []
+             self._probe(f"trigger scan failed: {type(error).__name__}")
+@@ -399,6 +407,16 @@ class LifeInitiative:
+             self._probe("no-trigger skip")
+             return None
+         self._probe(f"trigger={triggers.summarize(hits)}")
++        if not self._slot_allows(local_now, hits):
++            self.last_blocked = "slot_cap"
++            self._probe(f"slot_cap skip slot={self._slot_label(local_now)} "
++                        f"used={self._slot_used(local_now)} hits={len(hits)}")
++            return None
++        try:
++            from . import triggers as _triggers
++            hits = _triggers.scan({}, recent_decision=self._recent_decision)
++        except Exception:  # noqa: BLE001
++            pass
+         try:
+             loop = asyncio.get_running_loop()
+         except RuntimeError:
+@@ -496,6 +514,84 @@ class LifeInitiative:
+         return self._int_or(self._budget(), "act_cap",
+                             settings.get("initiative_execute_daily_cap") or 20)
+ 
++    # -- 作息分档：一天不是一条平直的额度线 ---------------------------------
++
++    def _slot_bounds(self, local_now: datetime) -> tuple[int, int, float] | None:
++        for start, end, share in INITIATIVE_SLOTS:
++            if start <= local_now.hour < end:
++                return start, end, share
++        return None
++
++    def _slot_used(self, local_now: datetime, name: str = "plugin_decisions.jsonl") -> int:
++        """数当前时段已经起了几次念 / 真做了几次，口径与面板一致：读今天的流水。"""
++        bounds = self._slot_bounds(local_now)
++        if bounds is None:
++            return 0
++        start, end, _share = bounds
++        today = datetime.now().date().isoformat()
++        used = 0
++        try:
++            with (self._state_dir() / name).open("r", encoding="utf-8") as handle:
++                for line in handle:
++                    line = line.strip()
++                    if not line:
++                        continue
++                    try:
++                        row = json.loads(line)
++                    except Exception:  # noqa: BLE001
++                        continue
++                    ts = str(row.get("ts") or "")
++                    if ts[:10] != today:
++                        continue
++                    try:
++                        hour = int(ts[11:13])
++                    except (TypeError, ValueError):
++                        continue
++                    if start <= hour < end:
++                        used += 1
++        except Exception:  # noqa: BLE001
++            return 0
++        return used
++
++    def _slot_allows(self, local_now: datetime, hits: list[dict]) -> bool:
++        """本时段额度用完时，只给强契机让路；普通念头留到下一段。"""
++        bounds = self._slot_bounds(local_now)
++        if bounds is None:
++            return True
++        cap = self._decide_cap(self._settings())
++        if cap < 0:
++            return True
++        _start, _end, share = bounds
++        quota = max(1, round(cap * share))
++        if self._slot_used(local_now) < quota:
++            return True
++        for hit in hits:
++            try:
++                weight = float(hit.get("weight") or 0)
++            except (TypeError, ValueError):
++                weight = 0.0
++            if weight >= INITIATIVE_STRONG_WEIGHT:
++                return True
++            if str(hit.get("kind") or "") in INITIATIVE_STRONG_KINDS:
++                return True
++        return False
++
++    def _slot_label(self, local_now: datetime) -> str:
++        bounds = self._slot_bounds(local_now)
++        return f"{bounds[0]:02d}-{bounds[1]:02d}" if bounds else "off-slot"
++
++    def _act_slot_allows(self, local_now: datetime, cap: int, decision: dict) -> bool:
++        """真做也按作息放：本段做满了就留到下一段，除非这件事本身很要紧。"""
++        bounds = self._slot_bounds(local_now)
++        if bounds is None or cap < 0:
++            return True
++        _start, _end, share = bounds
++        quota = max(1, round(cap * share))
++        if self._slot_used(local_now, "plugin_acts.jsonl") < quota:
++            return True
++        trigger = str(decision.get("trigger") or "")
++        return any(kind in trigger for kind in INITIATIVE_STRONG_KINDS)
++
+     def _ledger_today(self, name: str):
+         """数今天流水条数，这是唯一计数口径。文件不在返回 None，让调用方退回自己的状态。"""
+         try:
+@@ -696,6 +792,14 @@ class LifeInitiative:
+         if cap >= 0 and self._acted_today() >= cap:
+             decision["execution"] = {"ok": False, "reason": "execute_daily_cap"}
+             return
++        # 作息分档：本段真做额度用完就留到下一段，别一下午连刷四小时。
++        try:
++            local_now = self.app.now().astimezone()
++        except Exception:  # noqa: BLE001
++            local_now = None
++        if local_now is not None and not self._act_slot_allows(local_now, cap, decision):
++            decision["execution"] = {"ok": False, "reason": "act_slot_cap"}
++            return
+         try:
+             loop = asyncio.get_running_loop()
+         except RuntimeError:
+diff --git a/companion_v2/role_work/life/triggers.py b/companion_v2/role_work/life/triggers.py
+index 500bfe0..ec6bb70 100644
+--- a/companion_v2/role_work/life/triggers.py
++++ b/companion_v2/role_work/life/triggers.py
+@@ -297,9 +297,12 @@ def suppress_novel() -> None:
+         pass
+ 
+ 
+-def scan(state: dict | None = None, *, quiet: bool = True, recent_decision=None) -> list[dict]:
++def scan(state: dict | None = None, *, quiet: bool = True, recent_decision=None,
++         persist: bool = True) -> list[dict]:
+     """扫一遍契机，按权重从高到低返回；没有契机返回空列表。"""
+     state = state or {}
++    # persist=False 用于「先看着不落账」的预扫：额度不够时不能把 watermark 写掉，
++    # 否则这次被挡下的契机（比如某集还没看完）今天就再也不会提出来了。
+     wm = _load_wm()
+     hits: list[dict] = []
+     hits += _chat_trigger(wm)
+@@ -323,7 +326,8 @@ def scan(state: dict | None = None, *, quiet: bool = True, recent_decision=None)
+             wm["last_fallback"] = now.strftime("%Y-%m-%d %H:%M:%S")
+             hits.append({"kind": "quiet", "weight": 0.2,
+                          "detail": "安静了一阵子，没什么新事，可以自己待着或者随便做点什么"})
+-    _save_wm(wm)
++    if persist:
++        _save_wm(wm)
+     hits.sort(key=lambda h: h.get("weight", 0), reverse=True)
+     return hits
+ 

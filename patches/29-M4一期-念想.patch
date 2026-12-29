@@ -1,0 +1,221 @@
+diff --git a/dev/null "b/data\\plugins\\astrbot_plugin_private_companion\\companion_v2\\role_work\\life\\initiative.py"
+index e69de29..2ecc59c 100644
+--- /dev/null
++++ "b/data\\plugins\\astrbot_plugin_private_companion\\companion_v2\\role_work\\life\\initiative.py"
+@@ -0,0 +1,149 @@
++"""The role's own next want: decide it here, publish it as a life source (M4 phase one).
++
++This module only decides and records.  It never starts a worker, never touches
++the body clock, and never changes another routine's schedule: the executor that
++actually watches a video or plays music is wired in a later patch, so this stage
++stays inside the "failure isolated + switchable off" contract of ADR-001.
++"""
++
++from __future__ import annotations
++
++import hashlib
++from datetime import datetime, time, timedelta
++from zoneinfo import ZoneInfo
++
++from companion_v2.execution.models import TaskError
++
++# 她清醒的时段（本地时间）。往外的时候交给 sleep 流程，不再另起活动。
++AWAKE_FROM = time(8, 30)
++AWAKE_TO = time(23, 30)
++
++# 想做的事只有这几种；rest 表示"什么都不做"，也算一个正当的决定。
++ACTIONS = ("listen", "watch", "rest")
++
++# 候选池故意写得具体一点：模糊的目标会让下游的素材与日记都空泛。
++TARGETS = {
++    "listen": ("一张没什么歌词的钢琴专辑", "一段大提琴独奏", "几张老爵士的现场录音",
++               "一个只有雨声和白噪音的歌单"),
++    "watch": ("一段讲老城区的纪录片", "一支做陶的手工视频", "一集介绍深海生物的科普片",
++              "一个拍街头小吃的短片"),
++}
++
++
++def _pick(options: tuple[str, ...], seed: str) -> str:
++    """同一小时里给出同一个选择，避免每 20 秒换一个念头。"""
++    if not options:
++        return ""
++    index = int(hashlib.sha1(seed.encode("utf-8")).hexdigest()[:8], 16) % len(options)
++    return options[index]
++
++
++class LifeInitiative:
++    """Decide whether the role wants something of its own right now."""
++
++    def __init__(self, runtime):
++        self.runtime = runtime
++        self.app = runtime.app
++        # 冷却与配额放在内存里：重启后最多多跑一次，不值得为它加一张表。
++        self._last_at: datetime | None = None
++        self._count = 0
++        self._day = ""
++        self.last_decision: dict | None = None
++        self.last_blocked: str | None = None
++        self.failure_code: str | None = None
++
++    # -- 门控 ---------------------------------------------------------------
++
++    def _settings(self) -> dict:
++        return self.runtime.settings or {}
++
++    def _roll_day(self, local_now: datetime) -> None:
++        today = local_now.date().isoformat()
++        if today != self._day:
++            self._day, self._count = today, 0
++
++    def _blocked_reason(self, now: datetime, local_now: datetime, busy: bool) -> str | None:
++        settings = self._settings()
++        if not settings.get("initiative_enabled"):
++            return "disabled"
++        if busy:
++            return "busy"
++        if not AWAKE_FROM <= local_now.time() <= AWAKE_TO:
++            return "quiet_hours"
++        self._roll_day(local_now)
++        cap, gap = settings.get("initiative_daily_cap"), settings.get("initiative_min_gap_minutes")
++        # 存进来的值可能是字符串（旧配置/手工改库），解析失败就退回默认，宁可不加限制也不炸。
++        try:
++            cap = int(cap)
++        except (TypeError, ValueError):
++            cap = 3
++        try:
++            gap = int(gap)
++        except (TypeError, ValueError):
++            gap = 90
++        if cap >= 0 and self._count >= cap:
++            return "daily_cap"
++        if gap > 0 and self._last_at is not None and now - self._last_at < timedelta(minutes=gap):
++            return "cooldown"
++        return None
++
++    # -- 决策 ---------------------------------------------------------------
++
++    def _bearings(self, now: datetime) -> dict:
++        context = self.runtime.context
++        profile = self.app.role_state.body_clock.profile(context, now=now)
++        return {"workload": profile.get("workload_score") or 0, "sleep_debt": profile.get("sleep_debt_minutes") or 0}
++
++    def _decide(self, now: datetime, local_now: datetime) -> dict | None:
++        bearings = self._bearings(now)
++        # 累了就先别安排新的，休息是个正当的决定。
++        if bearings["workload"] >= 0.8 or bearings["sleep_debt"] >= 240:
++            return {"action": "rest", "target": "", "minutes": 0,
++                    "reason": "身体消耗已经不小，先什么都不做",
++                    "text": "这会儿有点乏，不想安排什么，就安静待一会儿。"}
++
++        hour = local_now.hour
++        action = "listen" if hour < 13 or hour >= 19 else "watch"
++        seed = f"{self.runtime.context.key}:{local_now.date().isoformat()}:{hour}"
++        target = _pick(TARGETS[action], seed)
++        if not target:
++            return None
++        minutes = 15 if action == "listen" else 20
++        verb = "听一会儿" if action == "listen" else "看一会儿"
++        reason = "上午想安静一点" if hour < 12 else "下午想换个脑子" if hour < 19 else "夜里适合听点慢的"
++        return {"action": action, "target": target, "minutes": minutes, "reason": reason,
++                "text": f"{reason}，想{verb}{target}。"}
++
++    # -- 落库与发布 ---------------------------------------------------------
++
++    def _publish(self, decision: dict) -> None:
++        """把念想发布成她自己的素材，日记、时间线与主动联系都能读到。"""
++        text = decision["text"]
++        event = self.runtime.event("initiative", text)
++        decision["source_id"] = event.source.source_id
++        decision["at"] = event.occurred_at.isoformat()
++
++    def consider(self, *, now: datetime | None = None, busy: bool = False) -> dict | None:
++        """供 advance() 调用；任何异常都只记 failure_code，不影响聊天主链路。"""
++        if self.runtime.context is None or self.runtime.instruction is None:
++            return None
++        now = now or self.app.now()
++        timezone = ZoneInfo(self._settings().get("timezone") or "Asia/Shanghai")
++        local_now = now.astimezone(timezone)
++        blocked = self._blocked_reason(now, local_now, busy)
++        if blocked is not None:
++            self.last_blocked = blocked
++            return None
++        self.last_blocked = None
++        decision = None
++        try:
++            decision = self._decide(now, local_now)
++            if decision is None:
++                return None
++            self._publish(decision)
++        except (TaskError, ValueError, KeyError) as error:
++            self.failure_code = getattr(error, "code", "life_initiative_invalid")
++            return None
++        self._last_at, self._count = now, self._count + 1
++        self.last_decision = decision
++        return decision
+\ No newline at end of file
+diff --git a/upstream/life/runtime.py "b/data\\plugins\\astrbot_plugin_private_companion\\companion_v2\\role_work\\life\\runtime.py"
+index 403aba1..689afe4 100644
+--- a/upstream/life/runtime.py
++++ "b/data\\plugins\\astrbot_plugin_private_companion\\companion_v2\\role_work\\life\\runtime.py"
+@@ -19,6 +19,7 @@ from companion_v2.role_work.journal.models import JournalKind
+ 
+ from .calendar_work import require_window, reserve_routine_slot, routine_for
+ from .configuration import GROUP, target_for, values
++from .initiative import LifeInitiative
+ from .scheduling import (
+     next_bedtime,
+     next_bedtime_occurrence,
+@@ -44,6 +45,7 @@ class RoleLifeRuntime:
+         self.failure_code = None
+         self._closed = False
+         self._retired = False
++        self.initiative = None
+ 
+     @staticmethod
+     def _route(context):
+@@ -207,6 +209,8 @@ class RoleLifeRuntime:
+         if self.schedule_id in self.app.journal_schedule._schedules:
+             self.app.journal_schedule.remove(self.schedule_id)
+         self.settings = settings
++        if self.initiative is None:
++            self.initiative = LifeInitiative(self)
+         self._next_sleep = self._next_sleep_day = self._next_wake = self._next_calendar_work = self.next_reading_at = None
+         self.failure_code = None
+         if not settings["enabled"]:
+@@ -484,6 +488,10 @@ class RoleLifeRuntime:
+                     return
+             if not busy:
+                 self.advance_calendar_work(records, now)
++                # M4 一期：自己的念想。只决定并发布素材，不启动任何执行器；
++                # 开关默认关，异常也只停在 failure_code，不影响上面的 sleep/reading。
++                if self.initiative is not None:
++                    self.initiative.consider(now=now, busy=busy)
+         except (TaskError, ValueError, KeyError) as error:
+             self.failure_code = error.code if isinstance(error, TaskError) else "life_configuration_invalid"
+             self.cancel_running()
+diff --git a/upstream/life/configuration.py "b/data\\plugins\\astrbot_plugin_private_companion\\companion_v2\\role_work\\life\\configuration.py"
+index 7a84dc5..f5b5ae0 100644
+--- a/upstream/life/configuration.py
++++ "b/data\\plugins\\astrbot_plugin_private_companion\\companion_v2\\role_work\\life\\configuration.py"
+@@ -21,6 +21,8 @@ DEFAULTS = {"enabled": False, "diary_enabled": True, "diary_time": "23:50", "tim
+             "diary_style_prompt": "",
+             "dream_theme_candidates": "", "dream_mixed_themes_enabled": False,
+             "dream_intimate_theme_enabled": False, "dream_afterglow_mode": "auto",
++            # M4 一期：让她自己决定要不要做点什么（写入与执行在后续补丁接通前保持关闭）
++            "initiative_enabled": False, "initiative_min_gap_minutes": 90, "initiative_daily_cap": 3,
+             **REST_GATE_DEFAULTS}
+ OWNER = "role.life.settings"
+ SLEEP_FIELDS = frozenset(("sleep_enabled", "sleep_time", "sleep_timezone", "sleep_variation_minutes",
+diff --git a/upstream/product_init.py "b/data\\plugins\\astrbot_plugin_private_companion\\companion_v2\\product\\__init__.py"
+index 5380eb1..613b63e 100644
+--- a/upstream/product_init.py
++++ "b/data\\plugins\\astrbot_plugin_private_companion\\companion_v2\\product\\__init__.py"
+@@ -4,7 +4,7 @@ from typing import Any
+ 
+ PRODUCT_ID = "private_companion.v2"
+ PRODUCT_DISPLAY_NAME = "我会永远陪着你"
+-PRODUCT_VERSION = "7.5.3"
++PRODUCT_VERSION = "7.5.4"
+ PROTOCOL_VERSION = "companion.public-extension.v1"
+ 
+ 

@@ -1,0 +1,386 @@
+--- a/astrbot_plugin_private_companion/companion_v2/role_work/life/media_bridge.py
++++ b/astrbot_plugin_private_companion/companion_v2/role_work/life/media_bridge.py
+@@ -12,6 +12,7 @@
+ import asyncio
+ import datetime as _dt
+ import json
++from datetime import datetime
+ import sqlite3
+ from pathlib import Path
+ from typing import Any
+@@ -65,6 +66,26 @@
+         return json.loads(path.read_text(encoding="utf-8")) or {}
+     except Exception:  # noqa: BLE001
+         return {}
++
++
++def block_anime(anime: str) -> None:
++    """给某部番打个"暂时没有正片"的标记，当天不再让她自己撞上去。"""
++    name = (anime or "").strip()
++    if not name:
++        return
++    data = load_progress()
++    blocked = data.get("blocked") if isinstance(data.get("blocked"), dict) else {}
++    blocked[name] = datetime.now().strftime("%Y-%m-%d")
++    data["blocked"] = blocked
++    save_progress(data)
++
++
++def blocked_anime() -> list[str]:
++    """今天没有正片可看的番（只保留当天，第二天自动解封）。"""
++    data = load_progress()
++    blocked = data.get("blocked") if isinstance(data.get("blocked"), dict) else {}
++    today = datetime.now().strftime("%Y-%m-%d")
++    return [name for name, day in blocked.items() if str(day) == today]
+ 
+ 
+ def save_progress(data: dict) -> None:
+@@ -313,7 +334,9 @@
+     except Exception as exc:  # noqa: BLE001
+         return {"ok": False, "reason": f"episode_search_failed:{type(exc).__name__}"}
+     if not cands:
+-        return {"ok": False, "reason": "no_episode_source", "anime": anime, "episode": episode}
++        block_anime(anime)
++        return {"ok": False, "reason": "no_episode_source", "anime": anime, "episode": episode,
++                "blocked": blocked_anime()}
+     pick = None
+     page = 1
+     page_seconds = 0
+@@ -360,7 +383,81 @@
+         return {"ok": False, "reason": f"watch_failed:{type(exc).__name__}:{str(exc)[:200]}"}
+ 
+ 
++async def browse_music(ctx: Any, hint: str = "") -> dict:
++    """翻她关注的人（也就是你）的歌单，挑一首听。"""
++    star = await _find_star(ctx, "astrbot_plugin_netease_me")
++    if star is None:
++        return {"ok": False, "reason": "netease_plugin_missing", "candidates": _star_names(ctx)}
++    try:
++        client = star._client()
++        status = await client.login_status()
++        if not status.get("logged_in"):
++            return {"ok": False, "reason": "netease_not_logged_in"}
++        her_uid = int(status.get("userId") or 0)
++        follows = list(await client.user_follows(her_uid, limit=10) or [])
++        official = ("云音乐", "官方", "VIP", "电台", "音乐人")
++        people = [row for row in follows if row.get("uid")]
++        humans = [row for row in people
++                  if not any(key in str(row.get("nickname") or "") for key in official)]
++        people = humans or people
++        if not people:
++            return {"ok": False, "reason": "no_followees"}
++        seen = []
++        for person in people[:6]:
++            uid = int(person["uid"])
++            nickname = str(person.get("nickname") or "")
++            try:
++                playlists = list(await client.user_playlists(uid, limit=30) or [])
++            except Exception:  # noqa: BLE001
++                continue
++            usable = [pl for pl in playlists
++                      if pl.get("id") and int(pl.get("count") or 0) > 0 and not pl.get("subscribed")]
++            if hint:
++                matched = [pl for pl in usable if hint in str(pl.get("name") or "")]
++                usable = matched or usable
++            for playlist in usable[:3]:
++                seen.append(f"{nickname}/{playlist.get('name')}")
++                try:
++                    tracks = await client.playlist_tracks(int(playlist["id"]), limit=40)
++                except Exception:  # noqa: BLE001
++                    continue
++                songs = [s for s in (tracks.get("songs") or [])
++                         if _song_score(s, hint) >= 0 and s.get("id")]
++                if not songs:
++                    continue
++                pool = sorted(songs, key=lambda s: _song_score(s, hint), reverse=True)[:6]
++                index = abs(hash((datetime.now().strftime("%Y%m%d"), int(playlist["id"])))) % len(pool)
++                chosen = pool[index]
++                sid = int(chosen["id"])
++                urls = await client.song_url(sid)
++                if not (urls and urls.get("url")):
++                    chosen = pool[0]
++                    sid = int(chosen["id"])
++                    urls = await client.song_url(sid)
++                    if not (urls and urls.get("url")):
++                        continue
++                text, meta = await star._impression(sid, None)
++                try:
++                    await client.scrobble(sid, seconds=180, source_id=0)
++                except Exception:  # noqa: BLE001
++                    pass
++                return {
++                    "ok": True,
++                    "song_id": sid,
++                    "title": str(chosen.get("name") or meta.get("song") or ""),
++                    "artists": str(chosen.get("artists") or ""),
++                    "from_playlist": str(playlist.get("name") or ""),
++                    "from_person": nickname,
++                    "summary": str(text or "")[:600],
++                }
++        return {"ok": False, "reason": "no_playlist_song", "checked": seen[:6]}
++    except Exception as exc:  # noqa: BLE001
++        return {"ok": False, "reason": f"browse_failed:{type(exc).__name__}:{str(exc)[:200]}"}
++
++
+ async def run(ctx: Any, kind: str, hint: str = "") -> dict:
++    if kind in ("browse", "browse_music"):
++        return await browse_music(ctx, hint)
+     if kind == "listen_music":
+         return await listen(ctx, hint)
+     if kind == "watch_video":
+--- a/astrbot_plugin_private_companion/companion_v2/role_work/life/initiative.py
++++ b/astrbot_plugin_private_companion/companion_v2/role_work/life/initiative.py
+@@ -7,6 +7,8 @@
+ """
+ 
+ from __future__ import annotations
++
++import threading
+ 
+ import hashlib
+ import asyncio
+@@ -24,7 +26,7 @@
+ AWAKE_TO = time(23, 30)
+ 
+ # 想做的事只有这几种；rest 表示"什么都不做"，也算一个正当的决定。
+-ACTIONS = ("listen", "watch", "read", "rest")
++ACTIONS = ("listen", "watch", "read", "browse", "rest")
+ 
+ # 候选池故意写得具体一点：模糊的目标会让下游的素材与日记都空泛。
+ # 小元补丁：候选必须是能搜到的具体条目（原来写的是"一张没什么歌词的钢琴专辑"这类
+@@ -55,14 +57,49 @@
+     def __init__(self, runtime):
+         self.runtime = runtime
+         self.app = runtime.app
+-        # 冷却与配额放在内存里：重启后最多多跑一次，不值得为它加一张表。
++        # 冷却与配额在内存里算，同时落到 life_initiative_state.json，重启后接着算。
+         self._last_at: datetime | None = None
+         self._count = 0
+         self._day = ""
++        # 生活 tick 可能多个线程同时进来，决策必须串行，否则冷却挡不住并发。
++        self._consider_lock = threading.Lock()
++        self._load_cooldown()
+         self.last_decision: dict | None = None
+         self._in_flight = False
+         self.last_blocked: str | None = None
+         self.failure_code: str | None = None
++
++    # -- 冷却状态 -------------------------------------------------------------
++
++    def _cooldown_file(self):
++        from .media_bridge import _data_root
++        return (_data_root() / "plugin_data" / "astrbot_plugin_private_companion"
++                / "installations" / "main" / "runtime" / "life_initiative_state.json")
++
++    def _load_cooldown(self) -> None:
++        try:
++            state = json.loads(self._cooldown_file().read_text(encoding="utf-8"))
++            raw = state.get("last_at")
++            self._last_at = datetime.fromisoformat(raw) if raw else None
++            self._count = int(state.get("count") or 0)
++            self._day = str(state.get("day") or "")
++        except Exception:  # noqa: BLE001
++            pass
++
++    def _save_cooldown(self) -> None:
++        try:
++            path = self._cooldown_file()
++            try:
++                state = json.loads(path.read_text(encoding="utf-8"))
++            except Exception:  # noqa: BLE001
++                state = {}
++            state["last_at"] = self._last_at.isoformat() if self._last_at else None
++            state["count"] = self._count
++            state["day"] = self._day
++            path.parent.mkdir(parents=True, exist_ok=True)
++            path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
++        except Exception:  # noqa: BLE001
++            pass
+ 
+     # -- 门控 ---------------------------------------------------------------
+ 
+@@ -255,10 +292,11 @@
+             f"欠睡 {bearings['sleep_debt']} 分钟。\n"
+             f"今天已经做过：{done_text}。\n"
+             f"上一次她的念头：{last_text}。\n"
++            + self._fail_line() + self._blocked_line()
+             + (f"她最近的口味：{self._preference_line()}（可以参考，不强制）。\n" if self._preference_line() else "")
+             + "\n"
+             "她能做的事：听歌（网易云，自己搜歌）、看番（按她追的番找正片单集）、读书（本地小说接着读）、休息（什么也不做）。\n"
+-            "只输出 JSON：{\"action\": \"listen 或 watch 或 read 或 rest\", \"target\": \"具体歌名或番名，rest 时可空\", "
++            "只输出 JSON：{\"action\": \"listen / watch / read / browse / rest 其中之一（browse=翻他的歌单）\", \"target\": \"具体歌名或番名，rest 时可空\", "
+             "\"minutes\": 15, \"reason\": \"她自己的理由\", \"text\": \"用她的口吻写一句此刻想做的事\"}\n"
+             "要求：聊动漫之后她完全可以想去看番，也可能想去听歌或接着读，别被契机种类限制；"
+             "忙碌度高不代表必须休息——只有真的困（欠睡很多）或她自己不想动时才 rest；"
+@@ -342,7 +380,9 @@
+             hits = []
+             self._probe(f"trigger scan failed: {type(error).__name__}")
+         if not hits:
+-            return None
++            self._probe("no-trigger skip")
++            return None
++        self._probe(f"trigger={triggers.summarize(hits)}")
+         try:
+             loop = asyncio.get_running_loop()
+         except RuntimeError:
+@@ -397,6 +437,33 @@
+         except Exception:  # noqa: BLE001
+             return {}
+ 
++    def _remember_failure(self, decision: dict, result: dict) -> None:
++        """把没做成的事记两小时，提示词里会提醒她别再撞。"""
++        try:
++            data = self._load_preferences()
++        except Exception:  # noqa: BLE001
++            return
++        rows = data.get("recent_failures") if isinstance(data.get("recent_failures"), list) else []
++        rows.append({
++            "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
++            "action": str(decision.get("action") or ""),
++            "target": str(decision.get("target") or decision.get("action") or ""),
++            "reason": str(result.get("reason") or "")[:60],
++        })
++        data["recent_failures"] = rows[-12:]
++        try:
++            self._save_preferences(data)
++        except Exception:  # noqa: BLE001
++            pass
++
++    def _save_preferences(self, data: dict) -> None:
++        try:
++            path = self._preferences_file()
++            path.parent.mkdir(parents=True, exist_ok=True)
++            path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
++        except Exception:  # noqa: BLE001
++            pass
++
+     def _remember_preference(self, action: str, result: dict) -> None:
+         """记住她的口味：谁唱的、追什么番、读哪本书，下次决策时她自己能想起来。"""
+         key = {"listen": "artists", "watch": "anime", "read": "novels"}.get(action)
+@@ -414,6 +481,38 @@
+             path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+         except Exception:  # noqa: BLE001
+             pass
++
++    def _fail_line(self) -> str:
++        """刚失败过的目标别再马上试一遍。"""
++        try:
++            data = self._load_preferences()
++        except Exception:  # noqa: BLE001
++            return ""
++        rows = data.get("recent_failures") if isinstance(data, dict) else None
++        if not isinstance(rows, list) or not rows:
++            return ""
++        now = datetime.now()
++        alive = []
++        for row in rows[-4:]:
++            try:
++                at = datetime.strptime(str(row.get("at") or ""), "%Y-%m-%d %H:%M:%S")
++            except (TypeError, ValueError):
++                continue
++            if (now - at).total_seconds() <= 7200:
++                alive.append(f"{row.get('target')}（{row.get('reason')}）")
++        if not alive:
++            return ""
++        return "刚刚试过但没成的：%s —— 两小时内别重复同一件，换个方向。\n" % "、".join(alive)
++
++    def _blocked_line(self) -> str:
++        """今天搜不到正片的番，直接告诉她别选。"""
++        try:
++            names = media_bridge.blocked_anime()
++        except Exception:  # noqa: BLE001
++            return ""
++        if not names:
++            return ""
++        return "今天这几部在 B 站搜不到正片，别选：%s。\n" % "、".join(names[:4])
+ 
+     def _preference_line(self) -> str:
+         data = self._load_preferences()
+@@ -438,7 +537,7 @@
+         self._probe(f"execute fallback read ok={result.get('ok')}")
+         if not result.get("ok"):
+             return
+-        want = {"listen": "想听歌", "watch": "想看番"}.get(action, "原本想做的事")
++        want = {"listen": "想听歌", "browse": "想翻他的歌单", "watch": "想看番"}.get(action, "原本想做的事")
+         decision["execution"] = dict(result)
+         decision["fallback_from"] = {"action": action, "reason": str(first.get("reason") or "")}
+         reason = str(decision.get("reason") or "")
+@@ -458,7 +557,7 @@
+     def _record_act(self, decision: dict, result: dict) -> None:
+         """把真做的事写进影子引擎的共享账本，让自由活动面板与日记都能看到。"""
+         action = str(decision.get("action") or "")
+-        kind = {"listen": "listen_music", "watch": "watch_video", "read": "read_novel", "rest": "rest"}.get(action)
++        kind = {"listen": "listen_music", "browse": "listen_music", "watch": "watch_video", "read": "read_novel", "rest": "rest"}.get(action)
+         if kind is None:
+             return
+         title = str(result.get("title") or result.get("anime") or decision.get("target") or "")
+@@ -493,7 +592,7 @@
+ 
+     def _schedule_execute(self, decision: dict) -> None:
+         """真做：把「想听/想看」交给对应插件；不阻塞主链路，失败只留痕。"""
+-        if decision.get("action") not in ("listen", "watch", "read", "rest"):
++        if decision.get("action") not in ("listen", "watch", "read", "browse", "rest"):
+             return
+         if not bool(self._settings().get("initiative_execute_enabled", True)):
+             decision["execution"] = {"ok": False, "reason": "execute_disabled"}
+@@ -538,6 +637,11 @@
+                 self._record_act(decision, result)
+                 self._remember_preference("read", result)
+                 try:
++                    from . import triggers as _tr
++                    _tr.suppress_novel()
++                except Exception:  # noqa: BLE001
++                    pass
++                try:
+                     self.runtime.event(
+                         "life_media",
+                         f"真的读了《{result.get('title')}》{result.get('summary', '')[:300]}",
+@@ -545,7 +649,7 @@
+                 except Exception:  # noqa: BLE001
+                     pass
+             return
+-        kind = "listen_music" if decision.get("action") == "listen" else "watch_video"
++        kind = {"listen": "listen_music", "browse": "browse_music"}.get(str(decision.get("action")), "watch_video")
+         try:
+             result = await media_bridge.run(self.app, kind, decision.get("target", ""))
+         except Exception as error:  # noqa: BLE001
+@@ -553,6 +657,7 @@
+         decision["execution"] = result
+         self._probe(f"execute action={decision.get('action')} result={json.dumps(result, ensure_ascii=False)[:400]}")
+         if not result.get("ok"):
++            self._remember_failure(decision, result)
+             await self._fallback_read(decision, result)
+             return
+         self._mark_executed()
+@@ -561,7 +666,11 @@
+         summary = str(result.get("summary") or "")[:400]
+         title = str(result.get("title") or decision.get("target") or "")
+         try:
+-            self.runtime.event("life_media", f"真的{('听' if kind == 'listen_music' else '看')}了《{title}》。{summary}")
++            origin = ""
++            if result.get("from_playlist"):
++                origin = f"（从他 {result.get('from_person') or ''} 的歌单《{result.get('from_playlist')}》里翻到的）"
++            verb = "听" if kind in ("listen_music", "browse_music") else "看"
++            self.runtime.event("life_media", f"真的{verb}了《{title}》{origin}。{summary}")
+         except Exception:  # noqa: BLE001
+             pass
+ 
+@@ -577,6 +686,11 @@
+             pass
+ 
+     def consider(self, *, now: datetime | None = None, busy: bool = False) -> dict | None:
++        """带锁入口：同一时刻只允许一个决策，避免两个 tick 撞车双发。"""
++        with self._consider_lock:
++            return self._consider_inner(now=now, busy=busy)
++
++    def _consider_inner(self, *, now: datetime | None = None, busy: bool = False) -> dict | None:
+         """供 advance() 调用；任何异常都只记 failure_code，不影响聊天主链路。"""
+         if self.runtime.context is None or self.runtime.instruction is None:
+             return None
+@@ -611,5 +725,6 @@
+             self._probe(f"unexpected {type(error).__name__}: {error}")
+             return None
+         self._last_at, self._count = now, self._count + 1
++        self._save_cooldown()
+         self.last_decision = decision
+         return decision

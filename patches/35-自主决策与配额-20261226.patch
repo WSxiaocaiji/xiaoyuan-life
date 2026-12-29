@@ -1,0 +1,334 @@
+diff --git a/companion_v2/role_work/life/initiative.py b/companion_v2/role_work/life/initiative.py
+--- a/companion_v2/role_work/life/initiative.py
++++ b/companion_v2/role_work/life/initiative.py
+@@ -361,12 +361,79 @@
+         stamp = getattr(event, "received_at", None) or getattr(event, "occurred_at", None)
+         decision["at"] = stamp.isoformat() if hasattr(stamp, "isoformat") else str(stamp)
+ 
++    def _executed_today(self) -> int:
++        state = self._life_state()
++        if str(state.get("executed_day") or "") != datetime.now().date().isoformat():
++            return 0
++        try:
++            return int(state.get("executed_count") or 0)
++        except (TypeError, ValueError):
++            return 0
++
++    def _mark_executed(self) -> None:
++        try:
++            state = self._life_state()
++            today = datetime.now().date().isoformat()
++            count = self._executed_today() + 1
++            state["executed_day"] = today
++            state["executed_count"] = count
++            from .media_bridge import _data_root
++            path = (_data_root() / "plugin_data" / "astrbot_plugin_private_companion"
++                    / "installations" / "main" / "runtime" / "life_initiative_state.json")
++            path.parent.mkdir(parents=True, exist_ok=True)
++            path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
++        except Exception:  # noqa: BLE001
++            pass
++
++    def _record_act(self, decision: dict, result: dict) -> None:
++        """把真做的事写进影子引擎的共享账本，让自由活动面板与日记都能看到。"""
++        action = str(decision.get("action") or "")
++        kind = {"listen": "listen_music", "watch": "watch_video", "read": "read_novel"}.get(action)
++        if kind is None:
++            return
++        title = str(result.get("title") or result.get("anime") or decision.get("target") or "")
++        row = {
++            "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
++            "action": kind,
++            "target": str(decision.get("target") or ""),
++            "detail": title,
++            "thought": str(decision.get("text") or ""),
++            "comment": str(decision.get("reason") or ""),
++            "source": "plugin",
++        }
++        try:
++            from pathlib import Path as _Path
++            path = _Path(r"D:\xiaoyuan-activity") / "state" / "plugin_acts.jsonl"
++            path.parent.mkdir(parents=True, exist_ok=True)
++            with path.open("a", encoding="utf-8") as handle:
++                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
++        except Exception:  # noqa: BLE001
++            return
++        # 顺手同步一次 free-day 汇总（失败不影响真做本身）
++        try:
++            import importlib.util as _ilu
++            from pathlib import Path as _Path2
++            mod_path = _Path2(r"D:\xiaoyuan-activity") / "src" / "companion_bridge.py"
++            spec = _ilu.spec_from_file_location("xiaoyuan_activity_bridge", mod_path)
++            module = _ilu.module_from_spec(spec)
++            spec.loader.exec_module(module)
++            module.sync()
++        except Exception:  # noqa: BLE001
++            pass
++
+     def _schedule_execute(self, decision: dict) -> None:
+         """真做：把「想听/想看」交给对应插件；不阻塞主链路，失败只留痕。"""
+         if decision.get("action") not in ("listen", "watch", "read", "rest"):
+             return
+         if not bool(self._settings().get("initiative_execute_enabled", True)):
+             decision["execution"] = {"ok": False, "reason": "execute_disabled"}
++            return
++        try:
++            cap = int(self._settings().get("initiative_execute_daily_cap") or 20)
++        except (TypeError, ValueError):
++            cap = 20
++        if cap >= 0 and self._executed_today() >= cap:
++            decision["execution"] = {"ok": False, "reason": "execute_daily_cap"}
+             return
+         try:
+             loop = asyncio.get_running_loop()
+@@ -391,6 +458,8 @@
+             decision["execution"] = result
+             self._probe(f"execute action=read ok={result.get('ok')} reason={result.get('reason', '')}")
+             if result.get("ok"):
++                self._mark_executed()
++                self._record_act(decision, result)
+                 try:
+                     self.runtime.event(
+                         "life_media",
+@@ -408,6 +477,8 @@
+         self._probe(f"execute action={decision.get('action')} result={json.dumps(result, ensure_ascii=False)[:400]}")
+         if not result.get("ok"):
+             return
++        self._mark_executed()
++        self._record_act(decision, result)
+         summary = str(result.get("summary") or "")[:400]
+         title = str(result.get("title") or decision.get("target") or "")
+         try:
+diff --git a/companion_v2/role_work/life/configuration.py b/companion_v2/role_work/life/configuration.py
+--- a/companion_v2/role_work/life/configuration.py
++++ b/companion_v2/role_work/life/configuration.py
+@@ -26,8 +26,8 @@
+             "dream_enabled": True, "dream_theme_candidates": "", "dream_mixed_themes_enabled": False,
+             "dream_intimate_theme_enabled": False, "dream_afterglow_mode": "auto",
+             # M4 一期：她自己的「接下来想做什么」；只决策与发布，执行器在后续补丁接通前不启用
+-            "initiative_enabled": True, "initiative_min_gap_minutes": 90, "initiative_daily_cap": 3,
+-            "initiative_execute_enabled": True,
++            "initiative_enabled": True, "initiative_min_gap_minutes": 20, "initiative_daily_cap": 60,
++            "initiative_execute_enabled": True, "initiative_execute_daily_cap": 20,
+             **REST_GATE_DEFAULTS}
+ OWNER = "role.life.settings"
+ SLEEP_RHYTHM_LIMITS = {
+diff --git a/companion_v2/role_work/life/media_bridge.py b/companion_v2/role_work/life/media_bridge.py
+--- a/companion_v2/role_work/life/media_bridge.py
++++ b/companion_v2/role_work/life/media_bridge.py
+@@ -27,7 +27,7 @@
+     "剪辑", "混剪", "名场面", "超甜", "解说", "盘点", "mad", "amv", "高燃",
+     "心动", "切片", "壁纸", "铃声", "op", "ed", "主题曲", "mv", "完整版",
+     "歌詞", "歌词", "反应", "reaction", "开箱", "漫画", "买", "手办", "pv",
+-    "预告", "特典", "ost", "角色歌", "声优",
++    "预告", "特典", "ost", "角色歌", "声优", "代投", "搬运", "国语版", "粤配",
+ )
+ 
+ 
+@@ -104,9 +104,53 @@
+             }
+     cands = [c for c in seen.values() if c["original"] and c["has_mark"]]
+     # 单集正片：5~45 分钟；优先“有番名 + 时长接近 24 分钟 + 标题靠前”
+-    single = [c for c in cands if 300 <= c["seconds"] <= 2700]
++    single = [c for c in cands if c["seconds"] == 0 or c["seconds"] >= 600]
+     single.sort(key=lambda c: (not c["has_anime"], abs(c["seconds"] - 1440)))
+     return single or cands
++
++
++def _episode_digits(part: str) -> int:
++    for raw in _re.findall(r"\d{1,3}", part or ""):
++        try:
++            return int(raw)
++        except ValueError:
++            continue
++    return 0
++
++
++async def _best_page(bvid: str) -> tuple[int, int, str]:
++    """分P视频里挑合法的单集（10–45 分钟），返回 (页码, 秒数, 分P标题)。"""
++    try:
++        from bilibili_api import video as _bili_video
++        info = await _bili_video.Video(bvid=bvid).get_info()
++    except Exception:  # noqa: BLE001
++        return 1, 0, ""
++    valid = [
++        (int(pg.get("page") or 1), int(pg.get("duration") or 0), str(pg.get("part") or ""))
++        for pg in (info.get("pages") or [])
++        if 600 <= int(pg.get("duration") or 0) <= 2700
++    ]
++    return max(valid, key=lambda item: item[1]) if valid else (1, 0, "")
++
++
++async def _episode_page(bvid: str, episode: int) -> tuple[int, int]:
++    """优先按集号匹配分P（EP04 / 第4话 / (4)），匹配不到就取最长合法分P。"""
++    try:
++        from bilibili_api import video as _bili_video
++        info = await _bili_video.Video(bvid=bvid).get_info()
++    except Exception:  # noqa: BLE001
++        return 0, 0
++    pages = info.get("pages") or []
++    for pg in pages:
++        duration = int(pg.get("duration") or 0)
++        if 600 <= duration <= 2700 and _episode_digits(str(pg.get("part") or "")) == episode:
++            return int(pg.get("page") or 1), duration
++    valid = [
++        (int(pg.get("page") or 1), int(pg.get("duration") or 0))
++        for pg in pages
++        if 600 <= int(pg.get("duration") or 0) <= 2700
++    ]
++    return max(valid, key=lambda item: item[1]) if valid else (0, 0)
+ 
+ 
+ def _resolve_ctx(app):
+@@ -270,8 +314,20 @@
+         return {"ok": False, "reason": f"episode_search_failed:{type(exc).__name__}"}
+     if not cands:
+         return {"ok": False, "reason": "no_episode_source", "anime": anime, "episode": episode}
+-    pick = cands[0]
++    pick = None
++    page = 1
++    page_seconds = 0
++    for candidate in cands[:6]:
++        index, seconds = await _episode_page(candidate["bvid"], episode)
++        if not index:
++            continue
++        pick, page, page_seconds = candidate, index, seconds
++        break
++    if pick is None:
++        return {"ok": False, "reason": "no_episode_page", "anime": anime, "episode": episode}
+     url = f"https://www.bilibili.com/video/{pick['bvid']}"
++    if page > 1:
++        url = f"{url}?p={page}"
+     out = await _watch_url(reactive, url)
+     if not out.get("ok"):
+         return out
+@@ -281,7 +337,8 @@
+     except Exception:  # noqa: BLE001
+         pass
+     out.update({"anime": anime, "episode": episode, "picked": pick["title"],
+-                "picked_seconds": pick["seconds"], "candidates": len(cands)})
++                "picked_seconds": page_seconds or pick["seconds"], "page": page,
++                "candidates": len(cands)})
+     return out
+ 
+ 
+diff --git a/src/companion_bridge.py b/src/companion_bridge.py
+--- a/src/companion_bridge.py
++++ b/src/companion_bridge.py
+@@ -27,6 +27,7 @@
+ COMPANION_DB = BASE / r"core\data\plugin_data\astrbot_plugin_private_companion\installations\main\runtime\companion-v2.sqlite3"
+ STATE = Path(r"D:\xiaoyuan-activity\state")
+ SHADOW_DB = STATE / "shadow.db"
++PLUGIN_ACTS = STATE / "plugin_acts.jsonl"
+ 
+ CN_TZ = timezone(timedelta(hours=8))
+ KIND_CN = {"watch_video": "看视频", "listen_music": "听歌", "read_novel": "看小说",
+@@ -72,6 +73,34 @@
+             meta = {}
+         out.append({"ts": ts, "action": action or "", "target": target or "",
+                     "detail": detail, "thought": thought or "", "comment": (meta or {}).get("reason", "")})
++    return out
++
++
++def _plugin_rows(since_local: str) -> list[dict]:
++    """插件侧真做的事（听歌/看番/读书）也并进当天的生活记录。"""
++    if not PLUGIN_ACTS.exists():
++        return []
++    out = []
++    try:
++        lines = PLUGIN_ACTS.read_text(encoding="utf-8").splitlines()
++    except Exception:  # noqa: BLE001
++        return []
++    for line in lines:
++        line = line.strip()
++        if not line:
++            continue
++        try:
++            row = json.loads(line)
++        except Exception:  # noqa: BLE001
++            continue
++        ts = str(row.get("ts") or "")
++        if ts < since_local:
++            continue
++        out.append({"ts": ts, "action": str(row.get("action") or ""),
++                    "target": str(row.get("target") or ""),
++                    "detail": str(row.get("detail") or ""),
++                    "thought": str(row.get("thought") or ""),
++                    "comment": str(row.get("comment") or "")})
+     return out
+ 
+ 
+@@ -196,7 +225,8 @@
+ def _sync_once(dry: bool = False) -> dict:
+     local = datetime.now(CN_TZ).date()
+     since = local.isoformat() + " 00:00:00"
+-    rows = _shadow_rows(since)
++    rows = _shadow_rows(since) + _plugin_rows(since)
++    rows.sort(key=lambda item: str(item.get("ts") or ""))
+     description = _describe(rows, local)
+     if not dry:
+         _close_previous_days(local)
+diff --git a/astrbot_plugin_self_activity/main.py b/astrbot_plugin_self_activity/main.py
+--- a/astrbot_plugin_self_activity/main.py
++++ b/astrbot_plugin_self_activity/main.py
+@@ -156,19 +156,58 @@
+         try:
+             sql = f"SELECT * FROM intentions {where} ORDER BY {order} LIMIT ? OFFSET ?"
+             cur = con.execute(sql, (*params, int(limit), int(offset)))
+-            return [dict(r) for r in cur.fetchall()]
++            rows = [dict(r) for r in cur.fetchall()]
++            merged = self._filter_rows(self._plugin_act_rows(), where, tuple(params))
++            if merged:
++                rows = sorted(rows + merged, key=lambda row: str(row.get("ts") or ""), reverse=order.upper().endswith("DESC"))
++                rows = rows[int(offset):int(offset) + int(limit)]
++            return rows
+         except sqlite3.Error as exc:  # noqa: BLE001
+             logger.debug("[self_activity] query failed: %s", exc)
+             return []
+         finally:
+             con.close()
+ 
++    def _plugin_act_rows(self) -> list[dict]:
++        """插件侧（陪伴小屋）她自己做的听歌/看番/读书，也并进念想流。"""
++        path = self.state_dir / "plugin_acts.jsonl"
++        rows: list[dict] = []
++        for index, item in enumerate(self._read_jsonl(path, limit=2000)):
++            ts = str(item.get("ts") or "").strip()
++            if not ts:
++                continue
++            note = json.dumps({"title": item.get("detail") or "", "reason": item.get("comment") or ""},
++                              ensure_ascii=False)
++            rows.append({
++                "id": -1000 - index, "ts": ts, "action": str(item.get("action") or ""),
++                "target": str(item.get("target") or ""), "status": "acted",
++                "thought": str(item.get("thought") or ""), "note": note,
++                "confidence": 1.0, "source": "plugin",
++            })
++        return rows
++
++    @staticmethod
++    def _filter_rows(rows: list[dict], where: str, params: tuple) -> list[dict]:
++        """只处理面板用到的三种过滤，其它条件放过（保证不漏显示）。"""
++        clause = (where or "").strip().upper()
++        if "DATE(TS)" in clause and params:
++            day = str(params[0])
++            return [row for row in rows if str(row.get("ts") or "")[:10] == day]
++        if "STATUS =" in clause and params:
++            value = str(params[0])
++            return [row for row in rows if str(row.get("status") or "") == value]
++        if "ACTION =" in clause and params:
++            value = str(params[0])
++            return [row for row in rows if str(row.get("action") or "") == value]
++        return rows
++
+     def _count(self, where: str = "", params: tuple = ()) -> int:
+         con = self._connect()
+         if con is None:
+             return 0
+         try:
+-            return int(con.execute(f"SELECT COUNT(*) FROM intentions {where}", params).fetchone()[0])
++            base = int(con.execute(f"SELECT COUNT(*) FROM intentions {where}", params).fetchone()[0])
++            return base + len(self._filter_rows(self._plugin_act_rows(), where, tuple(params)))
+         except sqlite3.Error:  # noqa: BLE001
+             return 0
+         finally:

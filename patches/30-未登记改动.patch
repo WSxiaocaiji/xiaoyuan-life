@@ -1,0 +1,83 @@
+diff --git a/astrbot_host/native_extensions/image_native/output_configuration.py b/astrbot_host/native_extensions/image_native/output_configuration.py
+index 05e52d6..f0028cc 100644
+--- a/astrbot_host/native_extensions/image_native/output_configuration.py
++++ b/astrbot_host/native_extensions/image_native/output_configuration.py
+@@ -85,6 +85,18 @@ def task_timeout_seconds(config) -> int:
+         connection = config.get(name)
+         if isinstance(connection, dict) and connection.get("base_url"):
+             budget = max(budget, _configured_timeout(connection.get("timeout_seconds")))
++    # [小元运维补丁 2026-12-07] v2 两种调用形态都要认：
++    #   1) config 直接是连接块（adapter 传的是 backend.config，含 base_url / timeout_seconds）
++    #   2) config 是插件配置（含 native_v2.output.<name>）
++    budget = max(budget, _configured_timeout(config.get("timeout_seconds")))
++    native = config.get("native_v2")
++    if isinstance(native, dict):
++        output = native.get("output")
++        if isinstance(output, dict):
++            for name in ("comfyui", "sd_webui"):
++                connection = output.get(name)
++                if isinstance(connection, dict) and connection.get("base_url"):
++                    budget = max(budget, _configured_timeout(connection.get("timeout_seconds")))
+     return min(MAX_TASK_TIMEOUT_SECONDS, budget)
+ 
+ 
+diff --git a/companion_v2/proactive/prompts.py b/companion_v2/proactive/prompts.py
+index 500de2e..1b8e2c0 100644
+--- a/companion_v2/proactive/prompts.py
++++ b/companion_v2/proactive/prompts.py
+@@ -751,6 +751,8 @@ def contact_output(text, *, official_alert=None, require_confidence=False):
+     if official_alert is not None:
+         allowed.update({"coverage", "coverage_quote"})
+     confidence = data.get("decision_confidence") if isinstance(data, dict) else None
++    if isinstance(data, dict) and data.get("decision") == "skip" and "text" not in data:
++        data["text"] = ""
+     if (not isinstance(data, dict) or not {"decision", "text"}.issubset(data)
+             or set(data) - allowed
+             or data["decision"] not in ("send", "skip") or not isinstance(data["text"], str)
+diff --git a/companion_v2/together/novel_library.py b/companion_v2/together/novel_library.py
+index 849d25f..999ef0c 100644
+--- a/companion_v2/together/novel_library.py
++++ b/companion_v2/together/novel_library.py
+@@ -18,6 +18,8 @@ import uuid
+ import zipfile
+ from xml.etree import ElementTree
+ 
++from companion_v2.storage.fs_paths import ensure_dir, fs_path
++
+ 
+ _CHAPTER_RE = re.compile(
+     r"^(?:\s{0,4})(第[零〇一二两三四五六七八九十百千万0-9]+[章节卷回部篇集]|"
+@@ -143,9 +145,9 @@ class NovelLibrary:
+ 
+     def __init__(self, data_dir: Path, *, max_upload_mb: int = 40) -> None:
+         self.data_dir = Path(data_dir)
+-        self.data_dir.mkdir(parents=True, exist_ok=True)
++        ensure_dir(self.data_dir)
+         self.books_dir = self.data_dir / "books"
+-        self.books_dir.mkdir(parents=True, exist_ok=True)
++        ensure_dir(self.books_dir)
+         self.database_path = self.data_dir / "novel_library.sqlite3"
+         self.max_upload_bytes = max(1, min(int(max_upload_mb or 40), 200)) * 1024 * 1024
+         self._lock = threading.RLock()
+@@ -154,7 +156,7 @@ class NovelLibrary:
+         self._initialize()
+ 
+     def _connect(self) -> sqlite3.Connection:
+-        connection = sqlite3.connect(self.database_path, timeout=20.0)
++        connection = sqlite3.connect(fs_path(self.database_path), timeout=20.0)
+         connection.row_factory = sqlite3.Row
+         connection.execute("PRAGMA foreign_keys = ON")
+         return connection
+@@ -256,9 +258,10 @@ class NovelLibrary:
+             raise ValueError("章节数量异常，已停止导入")
+         book_id = uuid.uuid4().hex
+         source_dir = self.books_dir / book_id
+-        source_dir.mkdir(parents=True, exist_ok=False)
++        ensure_dir(source_dir)
+         source_path = source_dir / f"source{suffix}"
+-        source_path.write_bytes(data)
++        with open(fs_path(source_path), "wb") as _fh:
++            _fh.write(data)
+         now = time.time()
+         paragraph_count = 0
+         try:

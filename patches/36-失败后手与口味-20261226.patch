@@ -1,0 +1,148 @@
+diff --git a/companion_v2/role_work/life/initiative.py b/companion_v2/role_work/life/initiative.py
+--- a/companion_v2/role_work/life/initiative.py
++++ b/companion_v2/role_work/life/initiative.py
+@@ -254,7 +254,9 @@
+             f"今天的忙碌度 {bearings['workload']}/100（按聊了多少、读了多久折算，越高表示今天越热闹，不是疲惫程度），"
+             f"欠睡 {bearings['sleep_debt']} 分钟。\n"
+             f"今天已经做过：{done_text}。\n"
+-            f"上一次她的念头：{last_text}。\n\n"
++            f"上一次她的念头：{last_text}。\n"
++            + (f"她最近的口味：{self._preference_line()}（可以参考，不强制）。\n" if self._preference_line() else "")
++            + "\n"
+             "她能做的事：听歌（网易云，自己搜歌）、看番（按她追的番找正片单集）、读书（本地小说接着读）、休息（什么也不做）。\n"
+             "只输出 JSON：{\"action\": \"listen 或 watch 或 read 或 rest\", \"target\": \"具体歌名或番名，rest 时可空\", "
+             "\"minutes\": 15, \"reason\": \"她自己的理由\", \"text\": \"用她的口吻写一句此刻想做的事\"}\n"
+@@ -385,10 +387,78 @@
+         except Exception:  # noqa: BLE001
+             pass
+ 
++    def _preferences_file(self):
++        from pathlib import Path as _Path
++        return _Path(r"D:\xiaoyuan-activity") / "state" / "preferences.json"
++
++    def _load_preferences(self) -> dict:
++        try:
++            return json.loads(self._preferences_file().read_text(encoding="utf-8"))
++        except Exception:  # noqa: BLE001
++            return {}
++
++    def _remember_preference(self, action: str, result: dict) -> None:
++        """记住她的口味：谁唱的、追什么番、读哪本书，下次决策时她自己能想起来。"""
++        key = {"listen": "artists", "watch": "anime", "read": "novels"}.get(action)
++        if not key:
++            return
++        name = str(result.get("artists") or result.get("anime") or result.get("title") or "").strip()
++        if not name:
++            return
++        data = self._load_preferences()
++        bucket = data.setdefault(key, {})
++        bucket[name] = int(bucket.get(name) or 0) + 1
++        try:
++            path = self._preferences_file()
++            path.parent.mkdir(parents=True, exist_ok=True)
++            path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
++        except Exception:  # noqa: BLE001
++            pass
++
++    def _preference_line(self) -> str:
++        data = self._load_preferences()
++        tops = []
++        for key, label in (("artists", "常听"), ("anime", "在追"), ("novels", "在读")):
++            bucket = data.get(key) or {}
++            if not bucket:
++                continue
++            names = [name for name, _count in sorted(bucket.items(), key=lambda item: -int(item[1] or 0))[:3]]
++            if names:
++                tops.append(f"{label}：" + "、".join(names))
++        return "，".join(tops)
++
++    async def _fallback_read(self, decision: dict, first: dict) -> None:
++        """想做的事没做成，退一步换一件：去读书，别让这次念头白起。"""
++        action = str(decision.get("action") or "")
++        try:
++            result = media_bridge.read_novel(self.app, "")
++        except Exception as error:  # noqa: BLE001
++            self._probe(f"fallback failed: {type(error).__name__}")
++            return
++        self._probe(f"execute fallback read ok={result.get('ok')}")
++        if not result.get("ok"):
++            return
++        want = {"listen": "想听歌", "watch": "想看番"}.get(action, "原本想做的事")
++        decision["execution"] = dict(result)
++        decision["fallback_from"] = {"action": action, "reason": str(first.get("reason") or "")}
++        reason = str(decision.get("reason") or "")
++        decision["reason"] = (reason + f"（{want}没成，改去读书了）").strip()
++        self._mark_executed()
++        self._record_act(decision, result)
++        self._remember_preference("read", result)
++        try:
++            summary = str(result.get("summary") or "")[:200]
++            self.runtime.event(
++                "life_media",
++                f"本来{want}，没成，就翻起了《{result.get('title')}》：{summary}",
++            )
++        except Exception:  # noqa: BLE001
++            pass
++
+     def _record_act(self, decision: dict, result: dict) -> None:
+         """把真做的事写进影子引擎的共享账本，让自由活动面板与日记都能看到。"""
+         action = str(decision.get("action") or "")
+-        kind = {"listen": "listen_music", "watch": "watch_video", "read": "read_novel"}.get(action)
++        kind = {"listen": "listen_music", "watch": "watch_video", "read": "read_novel", "rest": "rest"}.get(action)
+         if kind is None:
+             return
+         title = str(result.get("title") or result.get("anime") or decision.get("target") or "")
+@@ -450,6 +520,12 @@
+             except Exception:  # noqa: BLE001
+                 pass
+             decision["execution"] = {"ok": True, "reason": "rest_logged"}
++            try:
++                minutes = int(decision.get("minutes") or 0) or 15
++                rest_text = str(decision.get("target") or "").strip() or "眯了一会儿"
++                self._record_act(decision, {"ok": True, "title": rest_text, "summary": f"{minutes} 分钟"})
++            except Exception:  # noqa: BLE001
++                pass
+             self._probe("execute action=rest ok=True")
+             return
+         if decision.get("action") == "read":
+@@ -460,6 +536,7 @@
+             if result.get("ok"):
+                 self._mark_executed()
+                 self._record_act(decision, result)
++                self._remember_preference("read", result)
+                 try:
+                     self.runtime.event(
+                         "life_media",
+@@ -476,9 +553,11 @@
+         decision["execution"] = result
+         self._probe(f"execute action={decision.get('action')} result={json.dumps(result, ensure_ascii=False)[:400]}")
+         if not result.get("ok"):
++            await self._fallback_read(decision, result)
+             return
+         self._mark_executed()
+         self._record_act(decision, result)
++        self._remember_preference(str(decision.get("action") or ""), result)
+         summary = str(result.get("summary") or "")[:400]
+         title = str(result.get("title") or decision.get("target") or "")
+         try:
+diff --git a/src/companion_bridge.py b/src/companion_bridge.py
+--- a/src/companion_bridge.py
++++ b/src/companion_bridge.py
+@@ -30,7 +30,7 @@
+ PLUGIN_ACTS = STATE / "plugin_acts.jsonl"
+ 
+ CN_TZ = timezone(timedelta(hours=8))
+-KIND_CN = {"watch_video": "看视频", "listen_music": "听歌", "read_novel": "看小说",
++KIND_CN = {"watch_video": "看视频", "listen_music": "听歌", "read_novel": "看小说", "rest": "歇一会儿",
+            "paint": "画画", "sleep": "睡觉", "write": "写作", "idle": "发呆"}
+ # 每个动作在 description 里最多列几条细节，避免刷屏
+ MAX_DETAILS = 3
+@@ -135,6 +135,8 @@
+         return f"看了 {len(items)} 回小说" + ("：" + "、".join(details[:2]) if details else "")
+     if kind == "sleep":
+         return "睡了一会儿" if len(items) == 1 else f"睡了 {len(items)} 次"
++    if kind == "rest":
++        return "歇了一会儿" if len(items) == 1 else f"歇了 {len(items)} 次"
+     return f"{label} {len(items)} 次"
+ 
+ 

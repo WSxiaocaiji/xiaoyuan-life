@@ -1,0 +1,103 @@
+diff --git a/initiative.py b/initiative.py
+index 73f1dca..31d4880 100644
+--- a/initiative.py
++++ b/initiative.py
+@@ -414,6 +414,21 @@ class LifeInitiative:
+         decision["source_id"] = str(getattr(getattr(event, "source", None), "source_id", "") or "")
+         stamp = getattr(event, "received_at", None) or getattr(event, "occurred_at", None)
+         decision["at"] = stamp.isoformat() if hasattr(stamp, "isoformat") else str(stamp)
++        try:  # 面板要一个确定的「今天起了几次念」，状态文件会被并发覆盖，这里单独留流水。
++            from datetime import datetime as _dt
++            from pathlib import Path as _P
++            logp = _P(r"D:\xiaoyuan-activity") / "state" / "plugin_decisions.jsonl"
++            logp.parent.mkdir(parents=True, exist_ok=True)
++            row = json.dumps({
++                "ts": _dt.now().strftime("%Y-%m-%d %H:%M:%S"),
++                "action": str(decision.get("action") or ""),
++                "text": str(decision.get("text") or ""),
++                "trigger": str(decision.get("trigger") or ""),
++            }, ensure_ascii=False)
++            with logp.open("a", encoding="utf-8") as fh:
++                fh.write(row + "\n")
++        except Exception:  # noqa: BLE001
++            pass
+ 
+     def _executed_today(self) -> int:
+         state = self._life_state()
+diff --git a/self_activity_main.py b/self_activity_main.py
+index 90ec126..61eb5d5 100644
+--- a/self_activity_main.py
++++ b/self_activity_main.py
+@@ -310,6 +310,11 @@ class SelfActivityPlugin(Star):
+         rows = self._rows("WHERE date(ts) = ?", (_today(),), limit=5000)
+         used = len(rows)
+         acted = sum(1 for r in rows if r.get("status") == "acted")
++        companion = self._companion_today()
++        if "decided" in companion:
++            used = int(companion["decided"])
++        if "acted" in companion:
++            acted = int(companion["acted"])
+         return {
+             "decide_cap": decide,
+             "act_cap": act,
+@@ -323,6 +328,41 @@ class SelfActivityPlugin(Star):
+             "path": str(self.budget_file),
+         }
+ 
++    def _companion_today(self) -> dict:
++        """陪伴小屋（插件路径）今天起了几次念、真做了几次；按流水文件数，读不到就返回空。"""
++        base = Path(r"D:\xiaoyuan-activity") / "state"
++        today = _today()
++        out: dict = {}
++
++        def _count(name: str) -> int:
++            path = base / name
++            if not path.exists():
++                return 0
++            total = 0
++            try:
++                with path.open("r", encoding="utf-8-sig") as fh:
++                    for line in fh:
++                        line = line.strip()
++                        if not line or not line.startswith("{"):
++                            continue
++                        try:
++                            row = json.loads(line)
++                        except json.JSONDecodeError:
++                            continue
++                        if str(row.get("ts") or "")[:10] == today:
++                            total += 1
++            except OSError:
++                return 0
++            return total
++
++        decided = _count("plugin_decisions.jsonl")
++        acted = _count("plugin_acts.jsonl")
++        if decided:
++            out["decided"] = decided
++        if acted:
++            out["acted"] = acted
++        return out
++
+     def _save_budget(self, decide: int, act: int) -> dict:
+         decide = max(0, min(500, int(decide)))
+         act = max(0, min(200, int(act)))
+@@ -641,12 +681,15 @@ class SelfActivityPlugin(Star):
+         return json_response({"ok": True, "log": log_item, "memory": mem})
+ 
+     def _settings_payload(self) -> dict:
++        budget = self._budget_payload()
++        decide = int(budget.get("decide_cap") or 60)
++        act = int(budget.get("act_cap") or 20)
+         return {
+             "enable": bool(self._cfg("enable", True)),
+             "activity_dir": str(self._cfg("activity_dir", DEFAULT_ACTIVITY_DIR)),
+-            "decide_cap": int(self._cfg("decide_cap", 60) or 60),
+-            "act_cap": int(self._cfg("act_cap", 12) or 12),
+-            "daily_cap": int(self._cfg("act_cap", 12) or 12),
++            "decide_cap": decide,
++            "act_cap": act,
++            "daily_cap": act,
+             "show_detail": bool(self._cfg("show_detail", True)),
+         }
+ 

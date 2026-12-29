@@ -1,0 +1,166 @@
+# 34 契机驱动（triggers.py）+ 休息留痕 + 电脑待机睡眠补偿
+# 生成于 2026-12-26
+diff --git "a/data\\plugins\\astrbot_plugin_private_companion\\companion_v2\\role_work\\life\\body_clock.py.bak-suspendguard-20261226-094641" "b/data\\plugins\\astrbot_plugin_private_companion\\companion_v2\\role_work\\life\\body_clock.py"
+index 65c1d19..1705879 100644
+--- "a/data\\plugins\\astrbot_plugin_private_companion\\companion_v2\\role_work\\life\\body_clock.py.bak-suspendguard-20261226-094641"
++++ "b/data\\plugins\\astrbot_plugin_private_companion\\companion_v2\\role_work\\life\\body_clock.py"
+@@ -66,6 +66,35 @@ def classify_calendar_alarm(item, *, series=None) -> str | None:
+     return None
+ 
+ 
++_SUSPEND_MIN_SECONDS = 180
++_CLOCK_PROBE = None  # (wall, mono)
++_LAST_SUSPEND = None  # (wall_end, seconds)
++
++
++def _probe_clock(wall):
++    """检测系统待机：墙钟与单调钟的差值突变即说明机器休眠过。"""
++    global _CLOCK_PROBE, _LAST_SUSPEND
++    import time as _time
++    mono = _time.monotonic()
++    prev = _CLOCK_PROBE
++    _CLOCK_PROBE = (wall, mono)
++    if prev is None:
++        return
++    drift = (wall - prev[0]) - (mono - prev[1])
++    if drift >= _SUSPEND_MIN_SECONDS:
++        _LAST_SUSPEND = (wall, drift)
++
++
++def suspended_between(start, end):
++    """返回 [start, end] 与最近一次系统待机窗口的重叠秒数。"""
++    if _LAST_SUSPEND is None:
++        return 0
++    end_wall, seconds = _LAST_SUSPEND
++    begin_wall = end_wall - seconds
++    overlap = min(end_wall, end.timestamp()) - max(begin_wall, start.timestamp())
++    return max(0, round(overlap))
++
++
+ class RoleBodyClock:
+     def __init__(self, tasks, life):
+         self.tasks, self.life, self.runtime = tasks, life, tasks.runtime
+@@ -464,6 +493,7 @@ class RoleBodyClock:
+ 
+     def profile(self, context, *, now=None, sleep_enabled=None):
+         now = now or self.tasks.now()
++        _probe_clock(now.timestamp())
+         enabled = self._sleep_enabled(context) if sleep_enabled is None else bool(sleep_enabled)
+         return sleep_profile(self.episodes(context), workload_score=self.workload(context, now=now),
+                              now=now, sleep_enabled=enabled)
+@@ -620,6 +650,16 @@ class RoleBodyClock:
+                         if remaining <= 0
+                         else "中断已超出本段睡眠续睡上限，自然结束本次睡眠"
+                     )
++                    # 电脑待机期间进程冻结，墙钟照走却没人记账；补回这段睡眠，
++                    # 否则一觉醒来会被判成"几乎没睡"。
++                    suspend = suspended_between(activity.updated_at, at) if remaining > 0 else 0
++                    if suspend:
++                        missed = max(0, round((at - activity.updated_at).total_seconds()))
++                        finished_receipt = replace(
++                            finished_receipt,
++                            slept_seconds=min(172800, cleared.slept_seconds + missed),
++                        )
++                        checkpoint += "（检测到电脑待机，未计入的睡眠已按实际时长补齐）"
+                     changed = self.life.transition_activity(activity.activity_id, owner=role_owner(context),
+                         expected_revision=activity.revision, state=State.COMPLETED,
+                         operation_id="sleep-finish-short-" + digest([activity.activity_id, activity.revision]),
+diff --git "a/data\\plugins\\astrbot_plugin_private_companion\\companion_v2\\role_work\\life\\initiative.py.bak-resttrace-20261226-094641" "b/data\\plugins\\astrbot_plugin_private_companion\\companion_v2\\role_work\\life\\initiative.py"
+index 6ca7540..c56d2c1 100644
+--- "a/data\\plugins\\astrbot_plugin_private_companion\\companion_v2\\role_work\\life\\initiative.py.bak-resttrace-20261226-094641"
++++ "b/data\\plugins\\astrbot_plugin_private_companion\\companion_v2\\role_work\\life\\initiative.py"
+@@ -134,6 +134,15 @@ class LifeInitiative:
+         except Exception:  # noqa: BLE001
+             pass
+ 
++    def _recent_decision(self, window) -> bool:
++        """最近是否已经起过念，供契机的兜底判断用。"""
++        if self._last_at is None:
++            return False
++        try:
++            return (self.app.now() - self._last_at) < window
++        except Exception:  # noqa: BLE001
++            return False
++
+     def _decide(self, now: datetime, local_now: datetime) -> dict | None:
+         bearings = self._bearings(now)
+         hour = local_now.hour
+@@ -143,15 +152,36 @@ class LifeInitiative:
+                     "reason": "身体消耗已经不小，先什么都不做",
+                     "text": "这会儿有点乏，不想安排什么，就安静待一会儿。"}
+ 
+-        # 小元补丁：按时间段给一组候选（听/看/读都能轮到），并避开上一次刚做过的事。
++        # 小元补丁：先扫契机——被什么勾起来才起念；没有契机就不起念，等被勾。
++        try:
++            from . import triggers
++            hits = triggers.scan({}, recent_decision=self._recent_decision)
++        except Exception as error:  # noqa: BLE001
++            hits = []
++            self._probe(f"trigger scan failed: {type(error).__name__}")
++        if not hits:
++            return None
++        top = hits[0]
++        self._probe(f"trigger kind={top.get('kind')} weight={top.get('weight')} detail={top.get('detail')}")
++
+         pool = ("listen", "read") if hour < 13 else (
+             ("watch", "read") if hour < 19 else (
+                 ("listen", "watch", "read") if hour < 22 else ("listen", "read")))
+-        last = str(self._life_state().get("last_action") or "")
+-        rotated = tuple(item for item in pool if item != last)
+-        pool = rotated or pool
+         seed = f"{self.runtime.context.key}:{local_now.date().isoformat()}:{hour}"
+-        action = _pick(pool, seed + ":action")
++        mapped = {"novel": "read", "weather": "listen", "calendar": "read",
++                  "energy": "rest", "chat": "listen", "mood": "listen"}
++        action = mapped.get(str(top.get("kind") or "")) or _pick(pool, seed + ":action")
++        if action == "rest":
++            self._remember_action(action)
++            return {"action": "rest", "target": "", "minutes": 0,
++                    "reason": str(top.get("detail") or ""),
++                    "text": f"{top.get('detail') or '有点乏'}，先安静待一会儿。",
++                    "trigger": top}
++        last = str(self._life_state().get("last_action") or "")
++        if action == last:
++            alternatives = tuple(item for item in pool if item != last)
++            if alternatives:
++                action = _pick(alternatives, seed + ":alt")
+         self._remember_action(action)
+         if action == "read":
+             target = "手边那本书"
+@@ -162,8 +192,10 @@ class LifeInitiative:
+         minutes = 15 if action == "listen" else 20 if action == "watch" else 12
+         verb = "听一会儿" if action == "listen" else "看一会儿" if action == "watch" else "接着读一会儿"
+         reason = "上午想安静一点" if hour < 12 else "下午想换个脑子" if hour < 19 else "夜里适合听点慢的"
++        detail = str(top.get("detail") or "").rstrip("。")
++        text = f"{detail}，{reason}，想{verb}{target}。" if detail else f"{reason}，想{verb}{target}。"
+         return {"action": action, "target": target, "minutes": minutes, "reason": reason,
+-                "text": f"{reason}，想{verb}{target}。"}
++                "text": text, "trigger": top}
+ 
+     # -- 落库与发布 ---------------------------------------------------------
+ 
+@@ -177,7 +209,7 @@ class LifeInitiative:
+ 
+     def _schedule_execute(self, decision: dict) -> None:
+         """真做：把「想听/想看」交给对应插件；不阻塞主链路，失败只留痕。"""
+-        if decision.get("action") not in ("listen", "watch", "read"):
++        if decision.get("action") not in ("listen", "watch", "read", "rest"):
+             return
+         if not bool(self._settings().get("initiative_execute_enabled", True)):
+             decision["execution"] = {"ok": False, "reason": "execute_disabled"}
+@@ -190,6 +222,15 @@ class LifeInitiative:
+         loop.create_task(self._execute(decision))
+ 
+     async def _execute(self, decision: dict) -> None:
++        if decision.get("action") == "rest":
++            # 休息没有外部执行器，但必须留下一条生活素材，否则"补觉"在日记和面板里是隐形的。
++            try:
++                self.runtime.event("life_rest", str(decision.get("text") or "先安静待一会儿"))
++            except Exception:  # noqa: BLE001
++                pass
++            decision["execution"] = {"ok": True, "reason": "rest_logged"}
++            self._probe("execute action=rest ok=True")
++            return
+         if decision.get("action") == "read":
+             # 读书是纯本地 IO，不需要模型也不需要事件循环
+             result = media_bridge.read_novel(self.app, decision.get("target", ""))

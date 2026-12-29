@@ -1,0 +1,94 @@
+diff --git a/companion_v2/role_work/life/initiative.py b/companion_v2/role_work/life/initiative.py
+index 157475a..258a691 100644
+--- a/companion_v2/role_work/life/initiative.py
++++ b/companion_v2/role_work/life/initiative.py
+@@ -292,8 +292,10 @@ class LifeInitiative:
+             return None
+         lines: list[str] = []
+         for hit in hits[:4]:
+-            for line in (hit.get("lines") or [])[:3]:
+-                lines.append(f"- {line}")
++            raw_lines = hit.get("lines") or ([hit.get("detail")] if hit.get("detail") else [])
++            for line in raw_lines[:3]:
++                if line:
++                    lines.append(f"- {line}")
+         done = self._today_done(local_now)
+         done_text = "、".join(f"{key} {value} 次" for key, value in done.items()) or "还没有"
+         last = self.last_decision or {}
+@@ -369,7 +371,8 @@ class LifeInitiative:
+             return {"action": "rest", "target": "", "minutes": 0, "reason": "欠睡太多",
+                     "text": "有点困，先什么都不做，安静待一会儿。"}
+         mapped = {"novel": "read", "calendar": "read", "weather": "listen",
+-                  "energy": "rest", "chat": "listen", "mood": "listen"}
++                  "energy": "rest", "chat": "listen", "mood": "listen",
++                  "unfinished": "watch"}
+         action = mapped.get(str(top.get("kind") or "")) or "read"
+         if action == "rest":
+             return {"action": "rest", "target": "", "minutes": 0, "reason": str(top.get("detail") or ""),
+diff --git a/companion_v2/role_work/life/triggers.py b/companion_v2/role_work/life/triggers.py
+index 57ad2a8..500bfe0 100644
+--- a/companion_v2/role_work/life/triggers.py
++++ b/companion_v2/role_work/life/triggers.py
+@@ -185,6 +185,54 @@ def _calendar_trigger(wm: dict) -> list[dict]:
+     return out
+ 
+ 
++def _media_progress_file() -> Path:
++    """media_bridge 的追番进度：哪部番、看到第几集。"""
++    return (_plugin_data() / "astrbot_plugin_private_companion" / "installations"
++            / "main" / "runtime" / "life_media_progress.json")
++
++
++def _unfinished_trigger(wm: dict) -> list[dict]:
++    """她手上还没做完的事：追的番停在一集，歇够了就会接着看。
++
++    番剧没有服务端「读完一章」那种进度事件，只能看本地进度文件判断停滞；
++    同一集只报一次（watermark 记 updated 时间戳），避免每轮 tick 重复推「还没看完」。
++    """
++    out: list[dict] = []
++    try:
++        raw = _media_progress_file().read_text(encoding="utf-8")
++        progress = json.loads(raw) if raw.strip() else {}
++    except Exception:  # noqa: BLE001
++        progress = {}
++    if not isinstance(progress, dict):
++        return out
++    anime = str(progress.get("anime") or "").strip()
++    episode = progress.get("episode")
++    updated = str(progress.get("updated") or "").strip()
++    if not anime or not episode:
++        return out
++    now = datetime.now()
++    try:
++        when = datetime.fromisoformat(updated.replace("Z", "+00:00"))
++        if when.tzinfo is not None:
++            when = when.astimezone().replace(tzinfo=None)
++        rested = timedelta(minutes=25) <= (now - when) <= timedelta(hours=72)
++    except Exception:  # noqa: BLE001
++        rested = False
++    if not rested:
++        return out
++    key = f"unfinished:{anime}:{episode}"
++    if wm.get(key) == updated:
++        return out
++    wm[key] = updated
++    try:
++        next_episode = f"第 {int(episode) + 1} 集"
++    except (TypeError, ValueError):
++        next_episode = "下一集"
++    out.append({"kind": "unfinished", "weight": 0.9,
++                "detail": f"《{anime}》看到第 {episode} 集，还没接着看{next_episode}"})
++    return out
++
++
+ def _weather_trigger(wm: dict) -> list[dict]:
+     out: list[dict] = []
+     try:
+@@ -257,6 +305,7 @@ def scan(state: dict | None = None, *, quiet: bool = True, recent_decision=None)
+     hits += _chat_trigger(wm)
+     hits += _calendar_trigger(wm)
+     hits += _novel_trigger(wm)
++    hits += _unfinished_trigger(wm)
+     hits += _weather_trigger(wm)
+     hits += _state_trigger(wm, state)
+ 

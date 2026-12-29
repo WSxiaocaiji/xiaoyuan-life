@@ -1,0 +1,109 @@
+diff --git a/initiative.py b/initiative.py
+index 31d4880..157475a 100644
+--- a/initiative.py
++++ b/initiative.py
+@@ -126,7 +126,8 @@ class LifeInitiative:
+         if not AWAKE_FROM <= local_now.time() <= AWAKE_TO:
+             return "quiet_hours"
+         self._roll_day(local_now)
+-        cap, gap = settings.get("initiative_daily_cap"), settings.get("initiative_min_gap_minutes")
++        cap = self._decide_cap(settings)
++        gap = settings.get("initiative_min_gap_minutes")
+         # 存进来的值可能是字符串（旧配置/手工改库），解析失败就退回默认，宁可不加限制也不炸。
+         try:
+             cap = int(cap)
+@@ -143,7 +144,7 @@ class LifeInitiative:
+                 gap = int(override)
+         except Exception:  # noqa: BLE001
+             pass
+-        if cap >= 0 and self._count >= cap:
++        if cap >= 0 and self._decided_today() >= cap:
+             return "daily_cap"
+         if gap > 0 and self._last_at is not None:
+             # 用时间戳比较：冷却是跨重启读回来的，naive/aware 可能不一致，差值比较会直接 TypeError。
+@@ -458,6 +459,70 @@ class LifeInitiative:
+         from pathlib import Path as _Path
+         return _Path(r"D:\xiaoyuan-activity") / "state" / "preferences.json"
+ 
++    # -- 统一额度：一个账本（state\budget.json）+ 一个计数口径（state 下的 jsonl 流水） -----
++
++    def _state_dir(self):
++        from pathlib import Path as _Path
++        return _Path(r"D:\xiaoyuan-activity") / "state"
++
++    def _budget(self) -> dict:
++        """额度唯一来源。面板写 budget.json；读不到就退回 role.life 里的值，读失败不放开限制。"""
++        try:
++            data = json.loads((self._state_dir() / "budget.json").read_text(encoding="utf-8"))
++            return data if isinstance(data, dict) else {}
++        except Exception:  # noqa: BLE001
++            return {}
++
++    @staticmethod
++    def _int_or(data: dict, key: str, fallback) -> int:
++        try:
++            value = data.get(key)
++            if value is None:
++                raise TypeError
++            return int(value)
++        except (TypeError, ValueError):
++            try:
++                return int(fallback)
++            except (TypeError, ValueError):
++                return -1
++
++    def _decide_cap(self, settings: dict) -> int:
++        return self._int_or(self._budget(), "decide_cap", settings.get("initiative_daily_cap"))
++
++    def _execute_cap(self, settings: dict) -> int:
++        return self._int_or(self._budget(), "act_cap",
++                            settings.get("initiative_execute_daily_cap") or 20)
++
++    def _ledger_today(self, name: str):
++        """数今天流水条数，这是唯一计数口径。文件不在返回 None，让调用方退回自己的状态。"""
++        try:
++            path = self._state_dir() / name
++            today = datetime.now().date().isoformat()
++            total = 0
++            with path.open("r", encoding="utf-8") as handle:
++                for line in handle:
++                    line = line.strip()
++                    if not line:
++                        continue
++                    try:
++                        row = json.loads(line)
++                    except Exception:  # noqa: BLE001
++                        continue
++                    if str(row.get("ts") or "")[:10] == today:
++                        total += 1
++            return total
++        except Exception:  # noqa: BLE001
++            return None
++
++    def _decided_today(self) -> int:
++        counted = self._ledger_today("plugin_decisions.jsonl")
++        return self._count if counted is None else max(counted, self._count)
++
++    def _acted_today(self) -> int:
++        counted = self._ledger_today("plugin_acts.jsonl")
++        own = self._executed_today()
++        return own if counted is None else max(counted, own)
++
+     def _load_preferences(self) -> dict:
+         try:
+             return json.loads(self._preferences_file().read_text(encoding="utf-8"))
+@@ -624,11 +689,8 @@ class LifeInitiative:
+         if not bool(self._settings().get("initiative_execute_enabled", True)):
+             decision["execution"] = {"ok": False, "reason": "execute_disabled"}
+             return
+-        try:
+-            cap = int(self._settings().get("initiative_execute_daily_cap") or 20)
+-        except (TypeError, ValueError):
+-            cap = 20
+-        if cap >= 0 and self._executed_today() >= cap:
++        cap = self._execute_cap(self._settings())
++        if cap >= 0 and self._acted_today() >= cap:
+             decision["execution"] = {"ok": False, "reason": "execute_daily_cap"}
+             return
+         try:
+

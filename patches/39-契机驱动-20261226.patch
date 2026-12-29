@@ -1,0 +1,288 @@
+--- /dev/null
++++ b/astrbot_plugin_private_companion/companion_v2/role_work/life/triggers.py
+@@ -0,0 +1,285 @@
++﻿"""契机扫描：起念先看有没有被什么勾起来，而不是先看钟。
++
++原则（见 docs/自由活动维护指南.md §2.2、docs/想法对齐.md 判据第 1 条）：
++- 真人起念是被某件事勾起来的：刚聊过、书读到哪了、天变了、日历上快有事、身体状态突变。
++- 定时器只当兜底：长时间没有任何契机，才允许"安静一会儿"式的自起念。
++- 本模块只读库、不算 LLM、不写正文；空转成本接近 0。
++- 每条契机带 watermark，同一件事不会重复触发。
++"""
++
++from __future__ import annotations
++
++import json
++import sqlite3
++from datetime import datetime, timedelta, timezone
++from pathlib import Path
++
++STATE_DIR = Path(r"D:\xiaoyuan-activity\state")
++WATERMARK = STATE_DIR / "plugin_trigger_state.json"
++QUIET_AFTER = timedelta(hours=4)
++UMO = "她小元:FriendMessage:<qq>"
++
++
++def _data_root() -> Path:
++    """<core>/data —— media_bridge 的 _data_root 返回的就是这一层。"""
++    from .media_bridge import _data_root as root
++    return root()
++
++
++def _plugin_data() -> Path:
++    return _data_root() / "plugin_data"
++
++
++def _companion_db() -> Path:
++    return (_plugin_data() / "astrbot_plugin_private_companion" / "installations"
++            / "main" / "runtime" / "companion-v2.sqlite3")
++
++
++def _astrbot_db() -> Path:
++    return _data_root() / "data_v4.db"
++
++
++def _novel_db() -> Path:
++    return _plugin_data() / "astrbot_plugin_txt_novel" / "state.db"
++
++
++def _ro(path: Path):
++    return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
++
++
++def _load_wm() -> dict:
++    try:
++        return json.loads(WATERMARK.read_text(encoding="utf-8"))
++    except Exception:  # noqa: BLE001
++        return {}
++
++
++def _save_wm(wm: dict) -> None:
++    try:
++        STATE_DIR.mkdir(parents=True, exist_ok=True)
++        WATERMARK.write_text(json.dumps(wm, ensure_ascii=False, indent=1), encoding="utf-8")
++    except Exception:  # noqa: BLE001
++        pass
++
++
++def _chat_trigger(wm: dict) -> list[dict]:
++    """最近有没有新消息。只取时间戳与首句，不落原文。"""
++    out: list[dict] = []
++    try:
++        con = _ro(_astrbot_db())
++        row = con.execute(
++            "select value from preferences where scope='umo' and scope_id=? and key='sel_conv_id'",
++            (UMO,)).fetchone()
++        cid = json.loads(row[0])["val"] if row else None
++        if not cid:
++            con.close()
++            return out
++        r2 = con.execute("select content, updated_at from conversations where conversation_id=?",
++                         (cid,)).fetchone()
++        con.close()
++        if not r2 or not r2[0]:
++            return out
++        updated_at = str(r2[1] or "")
++        prev = str(wm.get("chat_updated") or "")
++        if not updated_at or updated_at <= prev:
++            return out
++        wm["chat_updated"] = updated_at
++        msgs = json.loads(r2[0])
++        head = ""
++        for m in reversed(msgs):
++            if str(m.get("role") or "").lower() not in ("user", "human"):
++                continue
++            parts = m.get("content")
++            text = ""
++            if isinstance(parts, list):
++                for part in parts:
++                    if isinstance(part, dict) and part.get("type") == "text":
++                        text = str(part.get("text") or "")
++                        break
++            elif isinstance(parts, str):
++                text = parts
++            text = " ".join(text.split())
++            if text and "<system_reminder>" not in text:
++                head = text[:40]
++                break
++        try:
++            _t = datetime.fromisoformat(updated_at).replace(tzinfo=timezone.utc).astimezone()
++            when = _t.strftime("%m-%d %H:%M")
++        except Exception:  # noqa: BLE001
++            when = updated_at[5:16].replace("T", " ")
++        out.append({"kind": "chat", "weight": 0.8,
++                    "detail": f"才和老大聊过（{when}）：{head}" if head else f"才和老大聊过（{when}）"})
++    except Exception:  # noqa: BLE001
++        pass
++    return out
++
++
++def _novel_trigger(wm: dict) -> list[dict]:
++    out: list[dict] = []
++    try:
++        con = _ro(_novel_db())
++        row = con.execute(
++            "select p.chapter, p.percent, p.updated_at, b.title, b.chapters "
++            "from progress p join books b on b.book_id=p.book_id limit 1").fetchone()
++        con.close()
++        if not row:
++            return out
++        chapter, percent, updated_at, title, chapters = row
++        prev = str(wm.get("novel_updated") or "")
++        now = datetime.now()
++        suppress = str(wm.get("novel_suppress_until") or "")
++        if suppress:
++            try:
++                if now < datetime.fromisoformat(suppress):
++                    return out
++            except Exception:  # noqa: BLE001
++                pass
++        stale = False
++        try:
++            stale = now - datetime.fromisoformat(str(updated_at)) > timedelta(hours=10)
++        except Exception:  # noqa: BLE001
++            stale = False
++        if str(updated_at) > prev:
++            wm["novel_updated"] = str(updated_at)
++            out.append({"kind": "novel", "weight": 0.6,
++                        "detail": f"《{title}》读到第 {chapter} 章（共 {chapters} 章）"})
++        elif stale and wm.get("novel_stale_fired") != now.strftime("%Y-%m-%d %H"):
++            wm["novel_stale_fired"] = now.strftime("%Y-%m-%d %H")
++            out.append({"kind": "novel", "weight": 0.4,
++                        "detail": f"《{title}》上次停在读第 {chapter} 章，还没读完"})
++    except Exception:  # noqa: BLE001
++        pass
++    return out
++
++
++def _calendar_trigger(wm: dict) -> list[dict]:
++    out: list[dict] = []
++    try:
++        now = datetime.now()
++        con = _ro(_companion_db())
++        rows = con.execute("select record_id, record_json from calendar_records").fetchall()
++        con.close()
++        for rid, raw in rows:
++            try:
++                rec = json.loads(raw) if isinstance(raw, str) else {}
++            except Exception:  # noqa: BLE001
++                continue
++            start = str(rec.get("start") or rec.get("start_at") or "")
++            if not start:
++                continue
++            try:
++                t = datetime.fromisoformat(start.replace("Z", "+00:00")).astimezone()
++            except Exception:  # noqa: BLE001
++                continue
++            delta = t - now
++            if timedelta(minutes=-5) <= delta <= timedelta(minutes=90):
++                key = f"cal:{rid}:{start}"
++                if wm.get(key):
++                    continue
++                wm[key] = 1
++                title = str(rec.get("title") or rec.get("summary") or "一件事")[:24]
++                out.append({"kind": "calendar", "weight": 0.7,
++                            "detail": f"日历上{t.strftime('%H:%M')}有「{title}」，就在眼前了"})
++    except Exception:  # noqa: BLE001
++        pass
++    return out
++
++
++def _weather_trigger(wm: dict) -> list[dict]:
++    out: list[dict] = []
++    try:
++        con = _ro(_companion_db())
++        row = con.execute(
++            "select observed_at, sample_json from proactive_weather_samples "
++            "order by observed_at desc limit 1").fetchone()
++        con.close()
++        if not row:
++            return out
++        observed, sample = row
++        prev = str(wm.get("weather_ts") or "")
++        if str(observed) > prev:
++            wm["weather_ts"] = str(observed)
++            text = ""
++            try:
++                s = json.loads(sample) if isinstance(sample, str) else {}
++                text = str(s.get("summary") or s.get("condition") or s.get("text") or "")[:40]
++            except Exception:  # noqa: BLE001
++                text = ""
++            out.append({"kind": "weather", "weight": 0.3,
++                        "detail": "天气记录更新了" + (f"：{text}" if text else "")})
++    except Exception:  # noqa: BLE001
++        pass
++    return out
++
++
++def _state_trigger(wm: dict, state: dict) -> list[dict]:
++    out: list[dict] = []
++    try:
++        cur = {"energy": state.get("energy"), "mood": str(state.get("mood") or "")}
++        prev = wm.get("state_snapshot") or {}
++        if prev:
++            try:
++                e0 = int(prev.get("energy")) if prev.get("energy") is not None else None
++                e1 = int(cur["energy"]) if cur["energy"] is not None else None
++                if e0 is not None and e1 is not None and e0 - e1 >= 15:
++                    out.append({"kind": "energy", "weight": 0.6, "detail": f"精力从 {e0} 掉到 {e1}"})
++            except Exception:  # noqa: BLE001
++                pass
++            m0, m1 = prev.get("mood") or "", cur["mood"]
++            if m0 and m1 and m0 != m1:
++                out.append({"kind": "mood", "weight": 0.4, "detail": f"心情从「{m0}」变成「{m1}」"})
++        wm["state_snapshot"] = cur
++    except Exception:  # noqa: BLE001
++        pass
++    return out
++
++
++def suppress_novel() -> None:
++    """她自己读完一章：把水位推到最新，两小时内这次进度变化不算契机。"""
++    try:
++        wm = _load_wm()
++        con = _ro(_novel_db())
++        row = con.execute("select updated_at from progress order by updated_at desc limit 1").fetchone()
++        con.close()
++        if row and row[0]:
++            wm["novel_updated"] = str(row[0])
++            wm["novel_suppress_until"] = (datetime.now() + timedelta(hours=2)).isoformat()
++            _save_wm(wm)
++    except Exception:  # noqa: BLE001
++        pass
++
++
++def scan(state: dict | None = None, *, quiet: bool = True, recent_decision=None) -> list[dict]:
++    """扫一遍契机，按权重从高到低返回；没有契机返回空列表。"""
++    state = state or {}
++    wm = _load_wm()
++    hits: list[dict] = []
++    hits += _chat_trigger(wm)
++    hits += _calendar_trigger(wm)
++    hits += _novel_trigger(wm)
++    hits += _weather_trigger(wm)
++    hits += _state_trigger(wm, state)
++
++    if quiet and not hits:
++        now = datetime.now()
++        floor = (now - QUIET_AFTER).strftime("%Y-%m-%d %H:%M:%S")
++        last = str(wm.get("last_fallback") or "")
++        quiet_ok = last < floor
++        if quiet_ok and recent_decision is not None:
++            try:
++                quiet_ok = not recent_decision(QUIET_AFTER)
++            except Exception:  # noqa: BLE001
++                quiet_ok = True
++        if quiet_ok:
++            wm["last_fallback"] = now.strftime("%Y-%m-%d %H:%M:%S")
++            hits.append({"kind": "quiet", "weight": 0.2,
++                         "detail": "安静了一阵子，没什么新事，可以自己待着或者随便做点什么"})
++    _save_wm(wm)
++    hits.sort(key=lambda h: h.get("weight", 0), reverse=True)
++    return hits
++
++
++def summarize(hits: list[dict]) -> str:
++    if not hits:
++        return "无"
++    return "；".join(str(h.get("detail") or "") for h in hits[:2])
