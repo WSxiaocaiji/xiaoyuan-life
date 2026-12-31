@@ -1,0 +1,215 @@
+diff --git a/companion_v2/role_work/life/initiative.py b/companion_v2/role_work/life/initiative.py
+index 943aa98..f0466b7 100644
+--- a/companion_v2/role_work/life/initiative.py
++++ b/companion_v2/role_work/life/initiative.py
+@@ -37,10 +37,10 @@ INITIATIVE_STRONG_WEIGHT = 0.6
+ INITIATIVE_STRONG_KINDS = frozenset({"unfinished", "chat", "novel"})
+ 
+ # 想做的事只有这几种；rest 表示"什么都不做"，也算一个正当的决定。
+-ACTIONS = ("listen", "watch", "read", "browse", "rest", "draw", "write")
++ACTIONS = ("listen", "watch", "read", "browse", "rest", "draw", "write", "cook")
+ # 消费型（听/看/读/逛/发呆）与产出型（画/写）走不同闸门：
+ # 产出型不看"今天还能刷几次"，而是看"手上这件事有没有真的做出来"。
+-PRODUCE_ACTIONS = ("draw", "write")
++PRODUCE_ACTIONS = ("draw", "write", "cook")
+ BURST_PER_HOUR = 4          # 一小时里最多连着做几件，防爆量
+ FUSE_MULTIPLIER = 1.5       # 日额度只当保险丝：超到 1.5 倍才硬停
+ PRODUCE_MIN_GAP_MINUTES = 180  # 产出型之间的最短间隔
+@@ -423,12 +423,13 @@ class LifeInitiative:
+             + (f"她最近的口味：{self._preference_line()}（可以参考，不强制）。\n" if self._preference_line() else "")
+             + "\n"
+             "她能做的事：听歌（网易云，自己搜歌）、看番（按她追的番找正片单集）、读书（本地小说接着读）、休息（什么也不做）"
+-            f"{self._draw_line()}{self._write_line()}\n"
++            f"{self._draw_line()}{self._write_line()}{self._cook_line()}\n"
+             f"只输出 JSON：{{\"action\": \"{self._action_options()} 其中之一（browse=翻他的歌单）\", \"target\": \"具体歌名或番名，rest 时可空，draw 时写一段英文画面描述（danbooru 标签式，例如「1girl, solo, night balcony, city lights, looking at viewer」）\", "
+             "\"minutes\": 15, \"reason\": \"她自己的理由\", \"text\": \"用她的口吻写一句此刻想做的事\"}\n"
+             "要求：聊动漫之后她完全可以想去看番，也可能想去听歌或接着读，别被契机种类限制；"
+             "忙碌度高不代表必须休息——只有真的困（欠睡很多）或她自己不想动时才 rest；"
+-            "target 必须能直接搜到（歌用「歌手 歌名」，番用番名）；draw 只在她真有空、真怀着点心事想画的时候选，不要天天画。"
++            "target 必须能直接搜到（歌用「歌手 歌名」，番用番名）；draw 只在她真有空、真怀着点心事想画的时候选，不要天天画；"
++            "cook 的 target 一般留空（她按冰箱自己挑），想指定某道菜时写菜名。"
+         )
+         try:
+             from astrbot_host.aux_llm import safe_aux_text_chat
+@@ -561,7 +562,12 @@ class LifeInitiative:
+ 
+     def _action_options(self) -> str:
+         """当前允许她选的动作串（画室忙时不含 draw）。"""
+-        actions = [action for action in ACTIONS if action != "draw" or self._draw_available()]
++        actions = [
++            action
++            for action in ACTIONS
++            if (action != "draw" or self._draw_available())
++            and (action != "cook" or self._cook_available())
++        ]
+         return " / ".join(actions)
+ 
+     def _draw_available(self) -> bool:
+@@ -653,6 +659,19 @@ class LifeInitiative:
+     def _write_line(self) -> str:
+         return "、写作（写一段随笔或小故事，主题她自己定）"
+ 
++    def _cook_line(self) -> str:
++        if not self._cook_available():
++            return ""
++        return "、做饭（在小厨房按冰箱里现有食材做一道菜，做完顺手拍张照片；target 留空就自己挑）"
++
++    def _cook_available(self) -> bool:
++        """小厨房插件在不在、能不能开火。"""
++        try:
++            meta = self.context.get_registered_star("astrbot_plugin_maid_cooking")
++            return getattr(meta, "star_cls", None) is not None
++        except Exception:  # noqa: BLE001
++            return False
++
+     def _draw_line(self) -> str:
+         if not self._draw_available():
+             return ""
+@@ -792,7 +811,7 @@ class LifeInitiative:
+ 
+     # -- 落库与发布 ---------------------------------------------------------
+ 
+-    _ACT_KIND = {"listen": "listen_music", "watch": "watch_video", "read": "read_novel"}
++    _ACT_KIND = {"listen": "listen_music", "watch": "watch_video", "read": "read_novel", "cook": "cook"}
+ 
+     def _recent_acts(self, minutes: int = 90) -> list[dict]:
+         """读最近真做流水，用来判断「刚做过」，读不到就当空。"""
+@@ -1175,7 +1194,7 @@ class LifeInitiative:
+         """把真做的事写进影子引擎的共享账本，让自由活动面板与日记都能看到。"""
+         action = str(decision.get("action") or "")
+         kind = {"listen": "listen_music", "browse": "listen_music", "watch": "watch_video",
+-                "read": "read_novel", "rest": "rest", "draw": "draw"}.get(action)
++                "read": "read_novel", "rest": "rest", "draw": "draw", "cook": "cook"}.get(action)
+         if kind is None:
+             return
+         title = str(result.get("title") or result.get("anime") or decision.get("target") or "")
+@@ -1238,7 +1257,7 @@ class LifeInitiative:
+             ends = self.app.now()
+             starts = ends - timedelta(minutes=max(1, int(minutes or 10)))
+             label = {"watch_video": "看番", "listen_music": "听歌", "read_novel": "读小说",
+-                     "rest": "发呆", "draw": "画画"}.get(kind, "做点自己的事")
++                     "rest": "发呆", "draw": "画画", "cook": "做饭"}.get(kind, "做点自己的事")
+             text = f"{label}：{title}" if title else label
+             ledger.add_activity(RoleActivity(
+                 "life-" + _uuid.uuid4().hex, owner.persona_id, context.scope, starts,
+@@ -1249,7 +1268,7 @@ class LifeInitiative:
+ 
+     def _schedule_execute(self, decision: dict) -> None:
+         """真做：把「想听/想看」交给对应插件；不阻塞主链路，失败只留痕。"""
+-        if decision.get("action") not in ("listen", "watch", "read", "browse", "rest", "draw", "write"):
++        if decision.get("action") not in ("listen", "watch", "read", "browse", "rest", "draw", "write", "cook"):
+             return
+         if not bool(self._settings().get("initiative_execute_enabled", True)):
+             decision["execution"] = {"ok": False, "reason": "execute_disabled"}
+@@ -1397,6 +1416,32 @@ class LifeInitiative:
+             return False
+         return False
+ 
++    def _remember_watch_memory(self, decision: dict, result: dict) -> None:
++        """自己看完一集，写一条进长期记忆；只对「看」生效，失败静默。"""
++        try:
++            if str(decision.get("action") or "") != "watch" or not result.get("ok"):
++                return
++            title = str(result.get("title") or decision.get("target") or "").strip()
++            if not title:
++                return
++            summary = str(result.get("summary") or "").strip()
++            line = f"她一个人在 B 站看了《{title}》"
++            if summary:
++                line += f"，看完的印象：{summary[:180]}"
++            scope = str(getattr(getattr(self.runtime, "context", None), "scope", "") or "")
++            from . import memory_bridge
++
++            async def _push() -> None:
++                try:
++                    await asyncio.to_thread(memory_bridge.import_text, line, scope)
++                except Exception:  # noqa: BLE001
++                    pass
++
++            loop = asyncio.get_running_loop()
++            loop.create_task(_push())
++        except Exception:  # noqa: BLE001
++            pass
++
+     def _start_sleep_for(self, decision: dict) -> dict:
+         """把"想睡了"变成身体时钟里真实的一段睡眠；失败原样报告，不假装睡了。"""
+         try:
+@@ -1552,7 +1597,7 @@ class LifeInitiative:
+                 self._live_ledger = None
+             else:
+                 label = {"watch": "看番", "listen": "听歌", "read": "读小说",
+-                         "write": "写作", "draw": "画画", "rest": "发呆"}.get(action, "做点自己的事")
++                         "write": "写作", "draw": "画画", "rest": "发呆", "cook": "做饭"}.get(action, "做点自己的事")
+                 text = f"{label}：{decision.get('target')}" if decision.get("target") else label
+                 saved = ledger.add_activity(RoleActivity(
+                     "live-" + uuid.uuid4().hex, owner.persona_id, context.scope,
+@@ -2022,6 +2067,32 @@ class LifeInitiative:
+         except Exception:  # noqa: BLE001
+             return
+ 
++    async def _cook_for_life(self, decision: dict) -> dict:
++        """让她自己下厨：直接调同进程的小厨房插件，拿回菜名、感受和照片路径。"""
++        try:
++            meta = self.context.get_registered_star("astrbot_plugin_maid_cooking")
++        except Exception:  # noqa: BLE001
++            meta = None
++        star = getattr(meta, "star_cls", None) if meta is not None else None
++        if star is None:
++            return {"ok": False, "reason": "kitchen_plugin_missing"}
++        cook = getattr(star, "life_cook", None)
++        if cook is None:
++            return {"ok": False, "reason": "kitchen_plugin_no_life_cook"}
++        target = str(decision.get("target") or "").strip()
++        try:
++            payload = await cook(mood=str(decision.get("text") or ""), dish_id=target)
++        except Exception as error:  # noqa: BLE001
++            return {"ok": False, "reason": f"cook_error:{type(error).__name__}"}
++        if not payload.get("ok"):
++            return {"ok": False, "reason": str(payload.get("reason") or "no_ready_recipe")}
++        record = payload.get("record") or {}
++        title = f"{record.get('emoji', '')}{record.get('name', '')}".strip() or "一顿饭"
++        return {"ok": True, "kind": "cook", "title": title,
++                "summary": str(record.get("impression") or ""),
++                "minutes": record.get("minutes"),
++                "image": str(payload.get("image_path") or "")}
++
+     async def _execute(self, decision: dict) -> None:
+         decision = self._maybe_spontaneous(decision)
+         if decision is None:
+@@ -2092,6 +2163,28 @@ class LifeInitiative:
+             else:
+                 self._remember_failure(decision, result)
+             return
++        if decision.get("action") == "cook":
++            self._live_begin(decision)
++            try:
++                result = await self._cook_for_life(decision)
++            except Exception as error:  # noqa: BLE001
++                result = {"ok": False, "reason": f"executor_error:{type(error).__name__}"}
++            if result.get("minutes"):
++                decision["minutes"] = result.get("minutes")
++            decision["execution"] = result
++            await self._hold_window(decision)
++            self._live_end(decision, result)
++            self._probe(f"execute action=cook ok={result.get('ok')} reason={result.get('reason', '')}")
++            if result.get("ok"):
++                self._mark_executed()
++                self._record_act(decision, result)
++                try:
++                    self.runtime.event("life_media", str(result.get("summary") or "自己做了顿饭")[:300])
++                except Exception:  # noqa: BLE001
++                    pass
++            else:
++                self._remember_failure(decision, result)
++            return
+         kind = {"listen": "listen_music", "browse": "browse_music"}.get(str(decision.get("action")), "watch_video")
+         self._live_begin(decision)
+         try:
+@@ -2111,6 +2204,7 @@ class LifeInitiative:
+             return
+         self._mark_executed()
+         self._record_act(decision, result)
++        self._remember_watch_memory(decision, result)
+         self._schedule_chain(decision, result)
+         self._remember_preference(str(decision.get("action") or ""), result)
+         summary = str(result.get("summary") or "")[:400]
